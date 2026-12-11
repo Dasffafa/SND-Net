@@ -30,6 +30,7 @@ MAX_SIDES = 6
 MAX_KW = 8
 MAX_TRAITS = 12
 MAX_MODS = 16
+MAX_COST_HEROES = 6
 
 
 # 对数压缩：把无上限增长的数值压缩到平滑区间，防止梯度爆炸
@@ -75,6 +76,8 @@ class EncodedObs:
     ab_v: np.ndarray            # [T]
     ab_kw: np.ndarray           # [T, MAX_KW]
     ab_kw_mask: np.ndarray      # [T, MAX_KW] bool
+    ab_cost_toks: np.ndarray    # [T, MAX_COST_HEROES]
+    ab_cost_mask: np.ndarray    # [T, MAX_COST_HEROES] bool
 
     opt_scalars: np.ndarray     # [T, NUM_OPTION_SCALARS]
     opt_col: np.ndarray         # [T]
@@ -238,16 +241,23 @@ def encode_obs(obs: dict[str, Any]) -> EncodedObs:
     ab_v = np.zeros(T, dtype=np.float32)
     ab_kw = np.zeros((T, MAX_KW), dtype=np.int64)
     ab_kw_mask = np.zeros((T, MAX_KW), dtype=bool)
+    ab_cost_toks = np.zeros((T, MAX_COST_HEROES), dtype=np.int64)
+    ab_cost_mask = np.zeros((T, MAX_COST_HEROES), dtype=bool)
 
     for i, a in enumerate(abilities):
         ti = a_offset + i
         tok_type[ti] = TOK_ABILITY
         is_tac = float(a.get("is_tactic", 0))
+        cost_heroes = a.get("cost_heroes", [])
         ab_scalars[ti, 0] = float(symlog(float(a["cost"])))
         ab_scalars[ti, 1] = float(a["can_cast"])
         ab_scalars[ti, 2] = is_tac
-        ab_scalars[ti, 3] = float(a.get("tactic_cost", 0)) / 5.0
+        ab_scalars[ti, 3] = float(len(cost_heroes)) / 5.0
         ab_scalars[ti, 4] = 1.0 - is_tac
+        for ch_i, ch in enumerate(cost_heroes[:MAX_COST_HEROES]):
+            if 0 <= int(ch) < n_h:
+                ab_cost_toks[ti, ch_i] = h_offset + int(ch)
+                ab_cost_mask[ti, ch_i] = True
         at, av = _fill_eff(a.get("eff"), ab_kw[ti], ab_kw_mask[ti])
         ab_t[ti] = at + 1
         ab_v[ti] = av
@@ -333,6 +343,8 @@ def encode_obs(obs: dict[str, Any]) -> EncodedObs:
         ab_v=ab_v,
         ab_kw=ab_kw,
         ab_kw_mask=ab_kw_mask,
+        ab_cost_toks=ab_cost_toks,
+        ab_cost_mask=ab_cost_mask,
         opt_scalars=opt_scalars,
         opt_col=opt_col,
         opt_hero_tok=opt_hero_tok,
@@ -397,6 +409,8 @@ def collate_obs(batch: list[EncodedObs], device: torch.device) -> dict[str, torc
         "ab_v": pad_tok([o.ab_v for o in batch], np.float32),
         "ab_kw": pad_tok([o.ab_kw for o in batch], np.int64),
         "ab_kw_mask": pad_tok([o.ab_kw_mask for o in batch], bool),
+        "ab_cost_toks": pad_tok([o.ab_cost_toks for o in batch], np.int64),
+        "ab_cost_mask": pad_tok([o.ab_cost_mask for o in batch], bool),
         "opt_scalars": pad_tok([o.opt_scalars for o in batch], np.float32),
         "opt_col": pad_tok([o.opt_col for o in batch], np.int64),
         "opt_hero_tok": pad_tok([o.opt_hero_tok for o in batch], np.int64),

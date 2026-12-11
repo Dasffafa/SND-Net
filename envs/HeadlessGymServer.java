@@ -535,7 +535,17 @@ public class HeadlessGymServer {
                 sb.append("{\"cost\":").append(isTactic ? 0 : present.getAbilityCost(ab));
                 sb.append(",\"can_cast\":").append(canCast ? 1 : 0);
                 sb.append(",\"is_tactic\":").append(isTactic ? 1 : 0);
-                sb.append(",\"tactic_cost\":").append(tacticCost);
+                sb.append(",\"cost_heroes\":[");
+                if (isTactic && canCast) {
+                    List<Integer> usedIdx = ((Tactic) ab).getUsedHeroIndices(present);
+                    if (usedIdx != null) {
+                        for (int ci = 0; ci < usedIdx.size(); ci++) {
+                            if (ci > 0) sb.append(',');
+                            sb.append(usedIdx.get(ci));
+                        }
+                    }
+                }
+                sb.append(']');
                 sb.append(",\"eff\":");
                 appendEffJson(sb, eff);
                 sb.append('}');

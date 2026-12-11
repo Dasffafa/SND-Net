@@ -133,6 +133,7 @@ class SNDEntityTransformer(nn.Module):
 
         # Ability & Option encoders
         self.ab_proj = nn.Linear(NUM_ABILITY_SCALARS + d, d)
+        self.ab_cost_heroes_proj = nn.Linear(d, d)
         self.opt_proj = nn.Linear(NUM_OPTION_SCALARS + d // 4, d)
 
         # Transformer trunk
@@ -218,9 +219,15 @@ class SNDEntityTransformer(nn.Module):
         tgt_h = torch.gather(h_tok, 1, tgt_idx) * (batch["mon_tgt_tok"] > 0).unsqueeze(-1)
         m_tok = m_tok + self.mon_tgt_proj(tgt_h)
 
-        # 4. 法术与战后选项 Token 编码
+        # 4. 法术与战后选项 Token 编码（战术技能会额外聚合被消耗英雄的当前骰面向量）
         ab_eff = self.eff_enc(batch["ab_t"], batch["ab_v"], batch["ab_kw"], batch["ab_kw_mask"])
         a_tok = F.gelu(self.ab_proj(torch.cat([batch["ab_scalars"], ab_eff], dim=-1)))
+        c_idx = batch["ab_cost_toks"]  # [B, T, K]
+        c_flat = c_idx.view(B, -1).unsqueeze(-1).expand(-1, -1, d)
+        c_feats = torch.gather(h_tok, 1, c_flat).view(B, T, -1, d)
+        c_mask = batch["ab_cost_mask"].unsqueeze(-1)
+        c_pool = (c_feats * c_mask).sum(dim=2)
+        a_tok = a_tok + self.ab_cost_heroes_proj(c_pool) * (c_mask.any(dim=2))
 
         # Option tokens
         opt_in = torch.cat([batch["opt_scalars"], self.col_emb(batch["opt_col"])], dim=-1)

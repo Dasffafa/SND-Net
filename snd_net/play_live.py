@@ -12,6 +12,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
+from snd_net.env import _default_java_bin
 from snd_net.eval_replay import describe_action_from_obs
 from snd_net.model import ModelConfig, SNDEntityTransformer
 from snd_net.tokenizer import PHASE_TO_ID, collate_obs, encode_obs
@@ -35,15 +36,23 @@ def run_live(args: argparse.Namespace) -> None:
     device = torch.device("cuda" if (torch.cuda.is_available() and not args.cpu) else "cpu")
     snd_net_dir = DEFAULT_ROOT
     snd_game_dir = Path(args.snd_dir or DEFAULT_SND_DIR)
+    if not snd_game_dir.exists():
+        local_snd = DEFAULT_ROOT / "snd"
+        if local_snd.exists():
+            snd_game_dir = local_snd
     classpath = f"{snd_net_dir / 'build'}{os.pathsep}{snd_game_dir}"
 
+    child_env = os.environ.copy()
+    child_env["SND_GAME_DIR"] = str(snd_game_dir)
     proc = subprocess.Popen(
-        ["java", "-cp", classpath, "LivePlayLauncher", str(args.delay)],
+        [_default_java_bin(), "-cp", classpath, "LivePlayLauncher", str(args.delay)],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
         bufsize=1,
         cwd=str(snd_net_dir),
+        env=child_env,
     )
 
     try:
@@ -58,10 +67,13 @@ def run_live(args: argparse.Namespace) -> None:
 
         cfg = ModelConfig.cpu_test(meta) if args.preset == "cpu_test" else ModelConfig.rtx4060(meta)
         model = SNDEntityTransformer(cfg).to(device)
-        if args.ckpt:
-            ckpt = torch.load(args.ckpt, map_location=device, weights_only=True)
-            model.load_state_dict(ckpt["model"])
-            print(f"[LivePlay] Loaded checkpoint: {args.ckpt} (update={ckpt.get('update', '?')})")
+        if not Path(args.ckpt).exists():
+            raise FileNotFoundError(
+                f"checkpoint not found: {args.ckpt}; pass the actual path via --ckpt"
+            )
+        ckpt = torch.load(args.ckpt, map_location=device, weights_only=True)
+        model.load_state_dict(ckpt["model"])
+        print(f"[LivePlay] Loaded checkpoint: {args.ckpt} (update={ckpt.get('update', '?')})")
         model.eval()
 
         ROLLING_ID = PHASE_TO_ID["ROLLING"]

@@ -244,7 +244,14 @@ public class LivePlayLauncher {
     private static void runIpcLoop(PrintStream ipcOut, long baseDelayMs) {
         try {
             // 等待桌面游戏初始化完毕
-            while (Main.self() == null || Main.atlas == null || Main.stage == null) {
+            while (true) {
+                try {
+                    if (Gdx.app != null && Main.self() != null && Main.atlas != null && Main.stage != null) {
+                        break;
+                    }
+                } catch (Exception ignored) {
+                    // Lwjgl3Application 尚未创建窗口时 Main.self() 可能抛 NPE
+                }
                 Thread.sleep(100);
             }
             runOnRenderAndWait(() -> {

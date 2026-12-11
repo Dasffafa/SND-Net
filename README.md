@@ -40,8 +40,23 @@ SND_GAME_DIR="$SND_GAME_DIR" python3 -m snd_net.eval_replay \
 生成的战报保存在 `replays/replay_latest.md`，训练时每次刷新最高关卡或保存断点还会自动生成 `.md` 战报与 `.replay.json` 录像文件。
 
 ### 4. 在真实游戏窗口中播放录像（用于录屏制作对比视频，不修改 `snd` 目录）
+
+Linux / macOS：
 ```bash
+export SND_GAME_DIR=/path/to/snd
 javac -cp "$SND_GAME_DIR" -d build envs/VisualReplayLauncher.java
 java -cp "build:$SND_GAME_DIR" VisualReplayLauncher replays/best_lvl18_u500.replay.json 700
 ```
-*(Windows 下将冒号 `:` 替换为分号 `;`，`700` 为每步播放间隔毫秒数，窗口标题栏会实时显示 `V(s)`、`P_win` 和当前 AI 动作。)*
+
+Windows PowerShell（本机默认用法）：
+```powershell
+chcp 65001 > $null
+$env:SND_GAME_DIR = "C:\Users\pc\SND-Net\snd"
+javac -cp "$env:SND_GAME_DIR" -d build envs/VisualReplayLauncher.java
+& "$env:JAVA_HOME\bin\java.exe" -Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8 -cp "build;$env:SND_GAME_DIR" VisualReplayLauncher "replays\best_lvl10_u5.replay.json" 700
+```
+
+- 最后一个参数 `700` 是每步基础间隔毫秒数，播放时可用 `1`/`2`/`3` 切换 0.5x/1x/2x 倍速。
+- 快捷键：`Space` 暂停/继续，`N` 单步，`1`/`2`/`3` 切换倍速。
+- 窗口标题栏实时显示 `V(s)`、`P_win` 和当前 AI 动作。
+- Windows 需使用 JDK 17+（`JAVA_HOME` 指向它），classpath 分隔符为 `;`；启动器已强制使用支持中文的 `DinkieBitmap-9px` 字体。

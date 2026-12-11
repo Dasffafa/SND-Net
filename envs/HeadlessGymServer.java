@@ -16,6 +16,7 @@ import com.tann.dice.gameplay.effect.eff.keyword.Keyword;
 import com.tann.dice.gameplay.effect.targetable.ability.Ability;
 import com.tann.dice.gameplay.effect.targetable.ability.spell.Spell;
 import com.tann.dice.gameplay.effect.targetable.ability.spell.SpellUtils;
+import com.tann.dice.gameplay.effect.targetable.ability.tactic.Tactic;
 import com.tann.dice.gameplay.fightLog.EntSideState;
 import com.tann.dice.gameplay.fightLog.EntState;
 import com.tann.dice.gameplay.fightLog.FightLog;
@@ -511,26 +512,30 @@ public class HeadlessGymServer {
         }
         sb.append(']');
 
-        // Abilities
+        // Abilities (Spells + Tactics: exported in BOTH ROLLING and TARGETING so rolling knows Tactic targets)
         List<Ability> abilityList = new ArrayList<>();
         sb.append(",\"abilities\":[");
-        if (present != null && "TARGETING".equals(phase)) {
+        if (present != null && ("ROLLING".equals(phase) || "TARGETING".equals(phase))) {
             List<TP<Ability, Boolean>> abilities = SpellUtils.getAvailableSpells(present);
             int aIdx = 0;
             for (TP<Ability, Boolean> tp : abilities) {
                 Ability ab = tp.a;
-                if (!ab.isUsable(present) || !present.isAbilityAvailable(ab)) continue;
-                boolean canCast = true;
+                if (!present.isAbilityAvailable(ab)) continue;
+                boolean isTactic = ab instanceof Tactic;
+                boolean canCast = ab.isUsable(present);
+                int tacticCost = isTactic ? ((Tactic) ab).getNumCost() : 0;
                 if (ab instanceof Spell) {
                     Spell sp = (Spell) ab;
-                    canCast = sp.canCast(present) && present.getTotalMana() >= present.getAbilityCost(sp);
+                    canCast = canCast && sp.canCast(present) && present.getTotalMana() >= present.getAbilityCost(sp);
                 }
                 if (aIdx > 0) sb.append(',');
                 aIdx++;
                 abilityList.add(ab);
                 Eff eff = ab.getDerivedEffects(present);
-                sb.append("{\"cost\":").append(present.getAbilityCost(ab));
+                sb.append("{\"cost\":").append(isTactic ? 0 : present.getAbilityCost(ab));
                 sb.append(",\"can_cast\":").append(canCast ? 1 : 0);
+                sb.append(",\"is_tactic\":").append(isTactic ? 1 : 0);
+                sb.append(",\"tactic_cost\":").append(tacticCost);
                 sb.append(",\"eff\":");
                 appendEffJson(sb, eff);
                 sb.append('}');

@@ -75,7 +75,8 @@ def run_replay(args: argparse.Namespace) -> None:
                 h_name = clean_tag(labels["hero_names"][i]) if i < len(labels["hero_names"]) else f"Hero#{i}"
                 h_side = clean_tag(labels["hero_up_descs"][i]) if i < len(labels["hero_up_descs"]) else "?"
                 status = "阵亡" if h["dead"] else f"HP={h['hp']}/{h['max_hp']} 盾={h['shields']} 预计受击={h['incoming']}"
-                log(f"  英雄 {i}: {h_name:<12} | {status:<28} | 当前面: {h_side}")
+                lock_tag = " [已锁]" if h.get("locked") else ""
+                log(f"  英雄 {i}: {h_name:<12} | {status:<28} | 当前面: {h_side}{lock_tag}")
             for i, m in enumerate(obs_raw["monsters"]):
                 m_name = clean_tag(labels["monster_names"][i]) if i < len(labels["monster_names"]) else f"Monster#{i}"
                 m_int = clean_tag(labels["monster_intents"][i]) if i < len(labels["monster_intents"]) else "?"
@@ -95,12 +96,21 @@ def run_replay(args: argparse.Namespace) -> None:
                 stop_act = 1 if stop_prob >= 0.5 else 0
                 lock_mask = [1 if (p >= 0.5 and alive) else 0 for p, alive in zip(lock_probs, enc.hero_alive_mask)]
 
+            already_locked = [
+                clean_tag(labels["hero_names"][i])
+                for i, h in enumerate(obs_raw["heroes"])
+                if h.get("locked") and i < len(labels["hero_names"])
+            ]
             lock_desc = ", ".join(
                 f"{clean_tag(labels['hero_names'][i])}:{'锁' if lock_mask[i] else '重掷'}({lock_probs[i]*100:.0f}%)"
                 for i in range(len(lock_mask))
                 if enc.hero_alive_mask[i]
             )
-            log(f"  [Step {step_idx:3d} ROLLING] P(停骰)={stop_prob*100:.1f}% -> {'停止重掷' if stop_act else f'重掷 [{lock_desc}]'}")
+            if stop_act:
+                cur_lock_str = f"已锁: {', '.join(already_locked)}" if already_locked else "当前无锁骰"
+                log(f"  [Step {step_idx:3d} ROLLING] P(停骰)={stop_prob*100:.1f}% -> 停止重掷 ({cur_lock_str})")
+            else:
+                log(f"  [Step {step_idx:3d} ROLLING] P(停骰)={stop_prob*100:.1f}% -> 重掷 [{lock_desc}]")
             obs_raw, reward, done, info = env.step_rolling(lock_mask, stop_act)
         else:
             probs = F.softmax(out["act_logits"][0], dim=-1).cpu().numpy()

@@ -242,8 +242,12 @@ def encode_obs(obs: dict[str, Any]) -> EncodedObs:
     for i, a in enumerate(abilities):
         ti = a_offset + i
         tok_type[ti] = TOK_ABILITY
+        is_tac = float(a.get("is_tactic", 0))
         ab_scalars[ti, 0] = float(symlog(float(a["cost"])))
         ab_scalars[ti, 1] = float(a["can_cast"])
+        ab_scalars[ti, 2] = is_tac
+        ab_scalars[ti, 3] = float(a.get("tactic_cost", 0)) / 5.0
+        ab_scalars[ti, 4] = 1.0 - is_tac
         at, av = _fill_eff(a.get("eff"), ab_kw[ti], ab_kw_mask[ti])
         ab_t[ti] = at + 1
         ab_v[ti] = av

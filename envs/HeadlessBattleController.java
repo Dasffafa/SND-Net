@@ -38,6 +38,7 @@ import com.tann.dice.gameplay.effect.targetable.ability.Ability;
 import com.tann.dice.gameplay.effect.targetable.ability.AbilityUtils;
 import com.tann.dice.gameplay.effect.targetable.ability.spell.Spell;
 import com.tann.dice.gameplay.effect.targetable.ability.spell.SpellUtils;
+import com.tann.dice.gameplay.effect.targetable.ability.tactic.Tactic;
 import com.tann.dice.gameplay.fightLog.EntSideState;
 import com.tann.dice.gameplay.fightLog.EntState;
 import com.tann.dice.gameplay.fightLog.FightLog;
@@ -390,6 +391,18 @@ public class HeadlessBattleController {
         if (action.kind == LegalAction.Kind.USE_DIE) {
             Hero h = (Hero) action.targetable.getSource();
             usedHeroesThisTurn.add(h);
+        } else if (action.kind == LegalAction.Kind.CAST_ABILITY && action.targetable instanceof Tactic) {
+            Tactic tac = (Tactic) action.targetable;
+            Snapshot snap = getPresent();
+            List<Integer> consumed = tac.getUsedHeroIndices(snap);
+            if (consumed != null) {
+                List<Hero> heroes = ctx.getParty().getHeroes();
+                for (int idx : consumed) {
+                    if (idx >= 0 && idx < heroes.size()) {
+                        usedHeroesThisTurn.add(heroes.get(idx));
+                    }
+                }
+            }
         }
         fl.addCommand(action.targetable, action.target, false);
         fl.instantCatchup();

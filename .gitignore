@@ -13,4 +13,5 @@ replays/
 runs/
 logs/
 wandb/
+hs_err_pid*.log
 .pytest_cache/

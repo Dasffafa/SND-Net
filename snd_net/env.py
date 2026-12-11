@@ -11,6 +11,8 @@ from typing import Any
 
 DEFAULT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SND_DIR = Path(os.environ.get("SND_GAME_DIR", "/home/thecatist/thecatist/snd"))
+# 每个无头 JVM 的堆上限；默认堆为物理内存 1/4，6~8 个进程会耗尽 Windows 提交内存
+JAVA_MAX_HEAP = os.environ.get("SND_JAVA_MAX_HEAP", "1g")
 
 
 # 选择可用的 java 可执行文件：优先 JAVA_HOME（避免 PATH 中旧版 JDK）
@@ -41,7 +43,16 @@ class SNDGymEnv:
         # 启动 Java 无头服务端进程并完成枚举维度握手
         classpath = f"{self.build_dir}{os.pathsep}{self.snd_game_dir}"
         self.proc = subprocess.Popen(
-            [java_bin, "-cp", classpath, "HeadlessGymServer"],
+            [
+                java_bin,
+                "-Xms128m",
+                f"-Xmx{JAVA_MAX_HEAP}",
+                "-XX:MaxMetaspaceSize=192m",
+                "-XX:ReservedCodeCacheSize=96m",
+                "-cp",
+                classpath,
+                "HeadlessGymServer",
+            ],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -66,10 +77,21 @@ class SNDGymEnv:
         assert self.proc.stdin is not None and self.proc.stdout is not None
         self.proc.stdin.write(json.dumps(payload, separators=(",", ":")) + "\n")
         self.proc.stdin.flush()
-        line = self.proc.stdout.readline()
-        if not line:
-            raise EOFError("HeadlessGymServer closed stdout unexpectedly")
-        return json.loads(line)
+        while True:
+            line = self.proc.stdout.readline()
+            if not line:
+                raise EOFError(
+                    f"HeadlessGymServer closed stdout unexpectedly (exit={self.proc.poll()})"
+                )
+            if line.strip():
+                break
+        try:
+            return json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(
+                f"Invalid IPC response from HeadlessGymServer "
+                f"(exit={self.proc.poll()}): {line!r}"
+            ) from exc
 
     # 重置到一局新的经典模式运行，返回初始局面观测
     def reset(self, seed: int | None = None, difficulty: int | None = None) -> dict[str, Any]:

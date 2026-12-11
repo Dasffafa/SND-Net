@@ -32,6 +32,8 @@ SND_GAME_DIR="$SND_GAME_DIR" python3 -u -m snd_net.train_ppo \
   --preset rtx4060 --num-envs 6 --rollout-steps 2048 --minibatch 256 --resume checkpoints/snd_net_u2000.pt --updates 10000
 ```
 
+每个无头 JVM 默认限制为 `-Xmx1g`（可用 `SND_JAVA_MAX_HEAP=768m` 调整）；若仍内存紧张，请减少 `--num-envs`。
+
 ### 3. 生成人类可读文本战报与单关 Paste 导入码
 ```bash
 SND_GAME_DIR="$SND_GAME_DIR" python3 -m snd_net.eval_replay \

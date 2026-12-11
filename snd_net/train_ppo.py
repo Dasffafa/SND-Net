@@ -209,7 +209,6 @@ def run_training(args: argparse.Namespace) -> None:
     battle_ids = [i * 1000000 for i in range(n_envs)]
     ep_returns = [0.0 for _ in range(n_envs)]
     ep_trace_lines: list[list[str]] = [[] for _ in range(n_envs)]
-    ep_replay_events: list[list[dict]] = [[] for _ in range(n_envs)]
     ep_trace_lvl: list[int] = [-1 for _ in range(n_envs)]
     ep_trace_turn: list[int] = [-1 for _ in range(n_envs)]
     ep_trace_phase: list[str] = ["" for _ in range(n_envs)]
@@ -218,7 +217,6 @@ def run_training(args: argparse.Namespace) -> None:
     eff_names = envs[0].eff_names
     best_ep_id = -1
     best_ep_trace: list[str] = []
-    best_ep_events: list[dict] = []
     ep_wins = 0
     ep_losses = 0
     max_level_seen = 1
@@ -243,19 +241,14 @@ def run_training(args: argparse.Namespace) -> None:
             phases = [obs_raw_list[e_i]["phase"] for e_i in range(n_envs)]
             levels = [int(obs_raw_list[e_i].get("level", 1)) for e_i in range(n_envs)]
 
-            # 需要时并行拉取人类可读标签与每回合 SaveState，与 GPU 前向重叠执行
+            # 需要时并行拉取人类可读标签，与 GPU 前向重叠执行
             label_futs = {}
-            turn_paste_envs: set[int] = set()
             for e_i in range(n_envs):
                 pc = phases[e_i]
-                tc = int(obs_raw_list[e_i].get("turn", 0))
-                need_turn_paste = pc in ("ROLLING", "TARGETING") and (
-                    ep_trace_phase[e_i] not in ("ROLLING", "TARGETING") or tc != ep_trace_turn[e_i]
-                )
-                if pc in ("PARTY_SELECT", "LEVEL_END_HERO", "LEVEL_END_ITEM") or need_turn_paste:
+                if pc in ("PARTY_SELECT", "LEVEL_END_HERO", "LEVEL_END_ITEM") or (
+                    pc in ("ROLLING", "TARGETING") and ep_trace_phase[e_i] not in ("ROLLING", "TARGETING")
+                ):
                     label_futs[e_i] = executor.submit(envs[e_i].get_trace_labels)
-                    if need_turn_paste:
-                        turn_paste_envs.add(e_i)
 
             # 1) 主线程完成 GPU 批量推理与动作采样，生成每个环境的一步决策
             decisions = []
@@ -266,13 +259,6 @@ def run_training(args: argparse.Namespace) -> None:
 
             for e_i, fut in label_futs.items():
                 ep_cached_labels[e_i] = fut.result()
-                if e_i in turn_paste_envs and ep_cached_labels[e_i].get("paste_str"):
-                    ep_replay_events[e_i].append({
-                        "t": "STATE",
-                        "lvl": levels[e_i],
-                        "turn": int(obs_raw_list[e_i].get("turn", 0)),
-                        "paste": ep_cached_labels[e_i]["paste_str"],
-                    })
 
             for e_i in range(n_envs):
                 enc = encs[e_i]
@@ -383,32 +369,11 @@ def run_training(args: argparse.Namespace) -> None:
                             sd = format_eff_short(sides[up_i], eff_names) if 0 <= up_i < len(sides) else "?"
                             parts.append(f"{hn}:{'锁' if lock_sample[hi] else '重掷'}({sd})")
                         act_text = f"重掷 [{', '.join(parts)}]"
-                    ep_replay_events[e_i].append({
-                        "t": "ROLL",
-                        "lock": lock_sample.tolist(),
-                        "stop": stop_act,
-                        "sides_up": [int(h.get("up_idx", 0)) for h in next_raw.get("heroes", [])],
-                        "val": round(val, 4),
-                        "pwin": round(pwin, 4),
-                        "text": act_text,
-                    })
                 else:
                     act_text = describe_action_from_obs(obs_raw_list[e_i], ep_cached_labels[e_i], eff_names, act_idx)
                     if e_i in selected_loadout_idx:
                         summary = loadout_summaries.get(e_i, "")
                         act_text += f" | 方案2选用配装#{selected_loadout_idx[e_i]}" + (f" ({summary})" if summary else "")
-                    if phase_cur == "TARGETING" and 0 <= act_idx < len(obs_raw_list[e_i].get("actions", [])):
-                        a_obj = obs_raw_list[e_i]["actions"][act_idx]
-                        ep_replay_events[e_i].append({
-                            "t": "TARGETING",
-                            "kind": int(a_obj["kind"]),
-                            "src": int(a_obj["src_idx"]),
-                            "tgt_type": int(a_obj["tgt_type"]),
-                            "tgt_idx": int(a_obj["tgt_idx"]),
-                            "val": round(val, 4),
-                            "pwin": round(pwin, 4),
-                            "text": act_text,
-                        })
 
                 ep_trace_step[e_i] += 1
                 step_lines, ep_trace_lvl[e_i], ep_trace_turn[e_i] = format_trace_step(
@@ -427,10 +392,8 @@ def run_training(args: argparse.Namespace) -> None:
                     max_level_seen = fin_lvl
                     best_ep_id = ep_ids[e_i]
                     best_ep_trace = list(ep_trace_lines[e_i])
-                    best_ep_events = list(ep_replay_events[e_i])
                 elif ep_ids[e_i] == best_ep_id:
                     best_ep_trace = list(ep_trace_lines[e_i])
-                    best_ep_events = list(ep_replay_events[e_i])
 
                 rec = StepRecord(
                     obs=enc,
@@ -480,7 +443,6 @@ def run_training(args: argparse.Namespace) -> None:
 
                     ep_ids[e_i] += 1
                     ep_trace_lines[e_i].clear()
-                    ep_replay_events[e_i].clear()
                     ep_trace_lvl[e_i] = -1
                     ep_trace_turn[e_i] = -1
                     ep_trace_phase[e_i] = ""
@@ -600,7 +562,6 @@ def run_training(args: argparse.Namespace) -> None:
                 trace_lines=best_ep_trace,
                 out_path=record_path,
                 header_title=f"SND-Net 破纪录精确复盘 ({tag}, max_lvl={max_level_seen})",
-                replay_events=best_ep_events,
             )
             print(f"  -> [Record Replay saved] {record_path}")
         # 每 replay_every 次 update（或保存 checkpoint 时）生成一次评估复盘

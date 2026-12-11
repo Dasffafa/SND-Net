@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import re
 from pathlib import Path
 
@@ -170,15 +169,11 @@ def save_recorded_trace(
     trace_lines: list[str],
     out_path: str | Path,
     header_title: str,
-    replay_events: list[dict] | None = None,
 ) -> Path:
     p = Path(out_path)
     p.parent.mkdir(parents=True, exist_ok=True)
     content = [f"# {header_title}", ""] + trace_lines
     p.write_text("\n".join(content) + "\n", encoding="utf-8")
-    if replay_events is not None:
-        rp = p.with_suffix(".replay.json")
-        rp.write_text(json.dumps({"title": header_title, "events": replay_events}, ensure_ascii=False, indent=2), encoding="utf-8")
     return p
 
 

@@ -1,4 +1,6 @@
 import com.badlogic.gdx.graphics.Color;
+import com.badlogic.gdx.utils.JsonReader;
+import com.badlogic.gdx.utils.JsonValue;
 import com.tann.dice.gameplay.battleTest.Difficulty;
 import com.tann.dice.gameplay.content.ent.Ent;
 import com.tann.dice.gameplay.content.ent.EntSize;
@@ -33,6 +35,9 @@ import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -70,6 +75,49 @@ public class HeadlessGymServer {
     private List<HeadlessBattleController.LoadoutSnapshot> pendingLoadouts = new ArrayList<>();
     private final List<PartyLayoutType> pendingPartyLayouts = new ArrayList<>();
     private int pendingDifficulty = 2;
+
+    // 专家评级先验词典与可调低权重系数（可通过环境变量 SND_EXPERT_PRIOR_WEIGHT 调整）
+    private final Map<String, Float> expertHeroPriors = new HashMap<>();
+    private final Map<String, Float> expertItemPriors = new HashMap<>();
+    private final Map<String, Float> expertModPriors = new HashMap<>();
+    private final float expertPriorWeight;
+
+    public HeadlessGymServer() {
+        float w = 0.4f;
+        try {
+            String envW = System.getenv("SND_EXPERT_PRIOR_WEIGHT");
+            if (envW != null && !envW.isEmpty()) w = Float.parseFloat(envW);
+        } catch (Exception ignored) {}
+        this.expertPriorWeight = w;
+        loadExpertPriors();
+    }
+
+    private void loadExpertPriors() {
+        try {
+            Path p = Paths.get("data", "expert_priors.json");
+            if (!Files.exists(p)) return;
+            String raw = Files.readString(p, StandardCharsets.UTF_8);
+            JsonValue root = new JsonReader().parse(raw);
+            loadPriorSection(root.get("heroes"), expertHeroPriors);
+            loadPriorSection(root.get("items"), expertItemPriors);
+            loadPriorSection(root.get("modifiers"), expertModPriors);
+        } catch (Exception e) {
+            System.err.println("[HeadlessGymServer] Failed to load expert_priors.json: " + e.getMessage());
+        }
+    }
+
+    private static void loadPriorSection(JsonValue section, Map<String, Float> target) {
+        if (section == null) return;
+        for (JsonValue child = section.child; child != null; child = child.next) {
+            if (child.name != null) {
+                target.put(child.name, child.asFloat());
+            }
+        }
+    }
+
+    private static String stripTags(String s) {
+        return s == null ? "" : s.replaceAll("\\[[^\\]]+\\]", "").trim();
+    }
 
     // 进程入口：隔离游戏内部打印日志到 stderr，只保留干净的 NDJSON 通信通道
     public static void main(String[] args) throws Exception {
@@ -576,18 +624,24 @@ public class HeadlessGymServer {
                 int tier = c.getTier();
                 int col = -1;
                 float bestDelta = 0f;
+                String cleanName = stripTags(c.getName());
                 if (c instanceof HeroType) {
                     HeroType ht = (HeroType) c;
                     col = ht.heroCol.ordinal();
+                    bestDelta = expertPriorWeight * expertHeroPriors.getOrDefault(cleanName, 0f);
                 } else if (c instanceof Item) {
                     Item it = (Item) c;
                     for (Hero h : ctrl.getContext().getParty().getHeroes()) {
                         float d = ctrl.evaluateItemEquipDelta(h, it);
                         if (d > bestDelta) bestDelta = d;
                     }
+                    float expPrior = expertItemPriors.getOrDefault(cleanName, 0f);
+                    bestDelta = 0.35f * bestDelta + expertPriorWeight * expPrior;
+                } else if (c instanceof Modifier) {
+                    bestDelta = expertPriorWeight * expertModPriors.getOrDefault(cleanName, 0f);
                 } else {
                     // General Choosable (0-tier tweak, right-side keyword, -1/4 tier random item, etc.)
-                    bestDelta = c.isPositive() ? 0.25f * Math.max(0, tier) : -0.5f;
+                    bestDelta = expertPriorWeight * (c.isPositive() ? 0.15f * Math.max(0, tier) : -0.3f);
                 }
                 sb.append("{\"type\":").append(optType)
                         .append(",\"tier\":").append(tier)

@@ -66,6 +66,7 @@ public class VisualReplayLauncher {
     private static volatile boolean paused = false;
     private static volatile boolean stepOnceRequested = false;
     private static volatile float speedMult = 1.0f;
+    private static volatile JsonValue pendingSidesUp = null;
 
     /** 顶层 HUD 与连线绘制 Actor（挂在 Main.stage 最前端） */
     private static class ReplayOverlayActor extends Actor {
@@ -274,6 +275,14 @@ public class VisualReplayLauncher {
             DungeonScreen ds = DungeonScreen.get();
             if (ds != null && ds.rollManager != null && !ds.rollManager.allDiceStopped()) return;
 
+            // 3D 抛骰物理停稳后，将骰面精确对齐到录像记录的落面索引
+            if (pendingSidesUp != null) {
+                JsonValue sidesToApply = pendingSidesUp;
+                pendingSidesUp = null;
+                Gdx.app.postRunnable(() -> applyLandedSides(sidesToApply));
+                return;
+            }
+
             if (cursor[0] >= events.size()) {
                 clearPreview();
                 hudStatus = title + " | [回放结束]";
@@ -419,6 +428,7 @@ public class VisualReplayLauncher {
                 }
             }
             if (ds.rollManager != null) {
+                pendingSidesUp = ev.get("sides_up");
                 ds.rollManager.requestPlayerRoll();
             }
             return;
@@ -443,6 +453,22 @@ public class VisualReplayLauncher {
         if (rt != null) {
             ds.targetingManager.target(rt.tgtEnt, rt.targetable);
         }
+    }
+
+    private static void applyLandedSides(JsonValue sidesArr) {
+        DungeonScreen ds = DungeonScreen.get();
+        if (ds == null || ds.getFightLog() == null || sidesArr == null) return;
+        Snapshot present = ds.getFightLog().getSnapshot(FightLog.Temporality.Present);
+        if (present == null) return;
+        List<EntState> heroes = present.getStates(true, null);
+        int idx = 0;
+        for (JsonValue sv = sidesArr.child; sv != null && idx < heroes.size(); sv = sv.next, idx++) {
+            int sideIdx = sv.asInt();
+            if (sideIdx >= 0 && sideIdx < 6) {
+                heroes.get(idx).getEnt().getDie().setSide(sideIdx);
+            }
+        }
+        ds.getFightLog().somethingChangedAllSnapshots();
     }
 
     private static class ResolvedTarget {

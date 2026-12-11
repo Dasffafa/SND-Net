@@ -387,6 +387,7 @@ def run_training(args: argparse.Namespace) -> None:
                         "t": "ROLL",
                         "lock": lock_sample.tolist(),
                         "stop": stop_act,
+                        "sides_up": [int(h.get("up_idx", 0)) for h in next_raw.get("heroes", [])],
                         "val": round(val, 4),
                         "pwin": round(pwin, 4),
                         "text": act_text,

@@ -366,7 +366,10 @@ def run_training(args: argparse.Namespace) -> None:
                             hn = clean_tag(h_names[hi]) if hi < len(h_names) else f"Hero#{hi}"
                             up_i = int(heroes_cur[hi].get("up_idx", 0))
                             sides = heroes_cur[hi].get("sides", [])
-                            sd = format_eff_short(sides[up_i], eff_names) if 0 <= up_i < len(sides) else "?"
+                            sd = heroes_cur[hi].get("up_desc") or (
+                                format_eff_short(sides[up_i], eff_names) if 0 <= up_i < len(sides) else "?"
+                            )
+                            sd = clean_tag(sd)
                             parts.append(f"{hn}:{'锁' if lock_sample[hi] else '重掷'}({sd})")
                         act_text = f"重掷 [{', '.join(parts)}]"
                 else:

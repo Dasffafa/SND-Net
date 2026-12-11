@@ -79,13 +79,13 @@ def generate_replay_from_model(
                 log(f"--- [Turn {turn}] 魔力 {obs_raw['mana']}/{obs_raw['max_mana']} | 重掷剩余 {obs_raw['rerolls']} | AI局面估值 V={val:+.4f} ---")
                 for i, h in enumerate(obs_raw["heroes"]):
                     h_name = clean_tag(labels["hero_names"][i]) if i < len(labels["hero_names"]) else f"Hero#{i}"
-                    h_side = clean_tag(labels["hero_up_descs"][i]) if i < len(labels["hero_up_descs"]) else "?"
-                    status = "阵亡" if h["dead"] else f"HP={h['hp']}/{h['max_hp']} 盾={h['shields']} 预计受击={h['incoming']}"
+                    h_side = clean_tag(h.get("up_desc") or (labels["hero_up_descs"][i] if i < len(labels["hero_up_descs"]) else "?"))
+                    status = "阵亡" if h["dead"] else f"HP={h['hp']}/{h['max_hp']} �?{h['shields']} 预计受击={h['incoming']}"
                     lock_tag = " [已锁]" if h.get("locked") else ""
-                    log(f"  英雄 {i}: {h_name:<12} | {status:<28} | 当前面: {h_side}{lock_tag}")
+                    log(f"  英雄 {i}: {h_name:<12} | {status:<28} | 当前�? {h_side}{lock_tag}")
                 for i, m in enumerate(obs_raw["monsters"]):
                     m_name = clean_tag(labels["monster_names"][i]) if i < len(labels["monster_names"]) else f"Monster#{i}"
-                    m_int = clean_tag(labels["monster_intents"][i]) if i < len(labels["monster_intents"]) else "?"
+                    m_int = clean_tag(m.get("up_desc") or (labels["monster_intents"][i] if i < len(labels["monster_intents"]) else "?"))
                     tgt = m["tgt_hero"]
                     tgt_str = clean_tag(labels["hero_names"][tgt]) if 0 <= tgt < len(labels["hero_names"]) else "无/全体"
                     status = "已死亡/逃跑" if m["dead"] else f"HP={m['hp']}/{m['max_hp']} 盾={m['shields']}"
@@ -218,11 +218,13 @@ def describe_action_from_obs(
         h_name = clean_tag(h_names[src_idx]) if src_idx < len(h_names) else f"英雄#{src_idx}"
         eff_str = "?"
         if src_idx < len(heroes):
-            up_i = int(heroes[src_idx].get("up_idx", 0))
-            sides = heroes[src_idx].get("sides", [])
-            if 0 <= up_i < len(sides):
-                eff_str = format_eff_short(sides[up_i], eff_names)
-        src_str = f"骰子[{h_name}: {eff_str}]"
+            eff_str = heroes[src_idx].get("up_desc") or "?"
+            if eff_str == "?":
+                up_i = int(heroes[src_idx].get("up_idx", 0))
+                sides = heroes[src_idx].get("sides", [])
+                if 0 <= up_i < len(sides):
+                    eff_str = format_eff_short(sides[up_i], eff_names)
+        src_str = f"骰子[{h_name}: {clean_tag(eff_str)}]"
     else:  # CAST_ABILITY
         ab_name = clean_tag(ab_names[src_idx]) if src_idx < len(ab_names) else f"技能#{src_idx}"
         eff_str = format_eff_short(abilities[src_idx].get("eff"), eff_names) if src_idx < len(abilities) else "?"
@@ -273,15 +275,18 @@ def format_trace_step(
         m_names = labels.get("monster_names", [])
         for i, h in enumerate(obs_raw.get("heroes", [])):
             h_name = clean_tag(h_names[i]) if i < len(h_names) else f"Hero#{i}"
-            up_i = int(h.get("up_idx", 0))
-            sides = h.get("sides", [])
-            side_str = format_eff_short(sides[up_i], eff_names) if 0 <= up_i < len(sides) else "?"
-            status = "阵亡" if h["dead"] else f"HP={h['hp']}/{h['max_hp']} 盾={h['shields']} 预计受击={h['incoming']}"
+            side_str = h.get("up_desc")
+            if not side_str:
+                up_i = int(h.get("up_idx", 0))
+                sides = h.get("sides", [])
+                side_str = format_eff_short(sides[up_i], eff_names) if 0 <= up_i < len(sides) else "?"
+            side_str = clean_tag(side_str)
+            status = "阵亡" if h["dead"] else f"HP={h['hp']}/{h['max_hp']} �?{h['shields']} 预计受击={h['incoming']}"
             lock_tag = " [已锁]" if h.get("locked") else ""
-            out.append(f"  英雄 {i}: {h_name:<12} | {status:<28} | 当前面: {side_str}{lock_tag}")
+            out.append(f"  英雄 {i}: {h_name:<12} | {status:<28} | 当前�? {side_str}{lock_tag}")
         for i, m in enumerate(obs_raw.get("monsters", [])):
             m_name = clean_tag(m_names[i]) if i < len(m_names) else f"Monster#{i}"
-            int_str = format_eff_short(m.get("up_eff"), eff_names)
+            int_str = clean_tag(m.get("up_desc")) if m.get("up_desc") else format_eff_short(m.get("up_eff"), eff_names)
             tgt = m["tgt_hero"]
             tgt_str = clean_tag(h_names[tgt]) if 0 <= tgt < len(h_names) else "无/全体"
             status = "已死亡/逃跑" if m["dead"] else f"HP={m['hp']}/{m['max_hp']} 盾={m['shields']}"

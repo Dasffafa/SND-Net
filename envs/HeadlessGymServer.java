@@ -743,8 +743,10 @@ public class HeadlessGymServer {
         sb.append(",\"up_idx\":").append(upIdx);
 
         // 6 sides
-        sb.append(",\"sides\":[");
         List<EntSideState> sides = hs.getAllSideStates();
+        String upDesc = (upIdx >= 0 && upIdx < sides.size()) ? sides.get(upIdx).describe() : "";
+        sb.append(",\"up_desc\":").append(jsonStr(upDesc));
+        sb.append(",\"sides\":[");
         for (int i = 0; i < sides.size(); i++) {
             if (i > 0) sb.append(',');
             appendEffJson(sb, sides.get(i).getCalculatedEffect());
@@ -780,6 +782,8 @@ public class HeadlessGymServer {
         Eff upEff = (upIdx >= 0 && upIdx < sides.size()) ? sides.get(upIdx).getCalculatedEffect() : null;
         sb.append(",\"up_eff\":");
         appendEffJson(sb, upEff);
+        String upDesc = (upIdx >= 0 && upIdx < sides.size()) ? sides.get(upIdx).describe() : "";
+        sb.append(",\"up_desc\":").append(jsonStr(upDesc));
 
         // Find target hero index from Snapshot.getAllTargeters
         int tgtHeroIdx = -1;
@@ -860,7 +864,7 @@ public class HeadlessGymServer {
                 int upIdx = h.getDie().getSideIndex();
                 List<EntSideState> sides = hs.getAllSideStates();
                 String desc = (upIdx >= 0 && upIdx < sides.size())
-                        ? sides.get(upIdx).getCalculatedEffect().describe()
+                        ? sides.get(upIdx).describe()
                         : "未知";
                 heroSides.add(desc);
             }
@@ -884,7 +888,7 @@ public class HeadlessGymServer {
                 int upIdx = m.getDie().getSideIndex();
                 List<EntSideState> sides = ms.getAllSideStates();
                 String desc = (upIdx >= 0 && upIdx < sides.size())
-                        ? sides.get(upIdx).getCalculatedEffect().describe()
+                        ? sides.get(upIdx).describe()
                         : "未知";
                 monIntents.add(desc);
             }

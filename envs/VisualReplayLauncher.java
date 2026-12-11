@@ -1,4 +1,5 @@
 import com.badlogic.gdx.Gdx;
+import com.badlogic.gdx.Input;
 import com.badlogic.gdx.backends.lwjgl3.Lwjgl3Application;
 import com.badlogic.gdx.backends.lwjgl3.Lwjgl3ApplicationConfiguration;
 import com.badlogic.gdx.graphics.Color;
@@ -7,12 +8,15 @@ import com.badlogic.gdx.graphics.g2d.Batch;
 import com.badlogic.gdx.graphics.glutils.ShapeRenderer;
 import com.badlogic.gdx.math.Vector2;
 import com.badlogic.gdx.scenes.scene2d.Actor;
+import com.badlogic.gdx.scenes.scene2d.InputEvent;
+import com.badlogic.gdx.scenes.scene2d.InputListener;
 import com.badlogic.gdx.scenes.scene2d.Touchable;
 import com.badlogic.gdx.utils.JsonReader;
 import com.badlogic.gdx.utils.JsonValue;
 import com.tann.dice.Main;
 import com.tann.dice.gameplay.content.ent.Ent;
 import com.tann.dice.gameplay.content.ent.Hero;
+import com.tann.dice.gameplay.content.ent.die.Die;
 import com.tann.dice.gameplay.effect.targetable.Targetable;
 import com.tann.dice.gameplay.effect.targetable.ability.Ability;
 import com.tann.dice.gameplay.effect.targetable.ability.spell.SpellUtils;
@@ -30,6 +34,7 @@ import com.tann.dice.platform.audio.DefaultSoundHandler;
 import com.tann.dice.platform.control.desktop.ItchControl;
 import com.tann.dice.screens.dungeon.DungeonScreen;
 import com.tann.dice.screens.dungeon.panels.entPanel.EntPanelCombat;
+import com.tann.dice.util.TannFont;
 import com.tann.dice.util.tp.TP;
 
 import java.nio.charset.StandardCharsets;
@@ -43,11 +48,11 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
 /**
- * 非侵入式游戏内视觉回放启动器（完全独立于 snd 源码目录）。
- * 支持：
- * 1. 行动前高亮来源英雄/技能并短暂绘制指向目标的连线；
- * 2. 绘制怪物掷骰后的攻击意图连线；
- * 3. 自然触发玩家回合结束，完整播放敌方攻击与阵亡动画后再同步下一回合状态。
+ * 路子1：基于原版完整游戏 UI 的非侵入式视觉回放器（不修改 snd 目录任何文件）。
+ * - 使用 normal Classic 模式加载（保留完整按钮、血条、音效与 3D 掷骰动画）；
+ * - 行动前高亮来源英雄/技能并短暂绘制指向目标连线；
+ * - 持续绘制怪物攻击意图连线；
+ * - 顶部悬浮 AI 解说 HUD（V(s)、P_win、当前决策），支持空格暂停、单步、0.5x/1x/2x 倍速。
  */
 public class VisualReplayLauncher {
 
@@ -56,44 +61,94 @@ public class VisualReplayLauncher {
     private static volatile boolean previewIsSpell = false;
     private static volatile Color previewColor = Color.GOLD;
 
-    /** 在 Main.stage 顶层绘制 AI 指向连线、来源高亮框与怪物意图连线 */
+    private static volatile String hudStatus = "正在初始化游戏...";
+    private static volatile String hudDetail = "";
+    private static volatile boolean paused = false;
+    private static volatile boolean stepOnceRequested = false;
+    private static volatile float speedMult = 1.0f;
+
+    /** 顶层 HUD 与连线绘制 Actor（挂在 Main.stage 最前端） */
     private static class ReplayOverlayActor extends Actor {
         private ShapeRenderer sr;
 
         ReplayOverlayActor() {
-            setTouchable(Touchable.disabled);
+            setTouchable(Touchable.enabled);
+            setBounds(0, 0, 1280, 760);
+            addListener(new InputListener() {
+                @Override
+                public boolean touchDown(InputEvent event, float x, float y, int pointer, int button) {
+                    if (getStage() == null) return false;
+                    float topY = getStage().getHeight();
+                    if (y < topY - 46f) return false; // 只拦截顶部 HUD 控制条点击
+                    float w = getStage().getWidth();
+                    if (x >= w - 260 && x < w - 180) {
+                        paused = !paused;
+                        return true;
+                    }
+                    if (x >= w - 175 && x < w - 105) {
+                        if (paused) stepOnceRequested = true;
+                        return true;
+                    }
+                    if (x >= w - 100 && x < w - 10) {
+                        if (speedMult < 0.8f) speedMult = 1.0f;
+                        else if (speedMult < 1.5f) speedMult = 2.0f;
+                        else speedMult = 0.5f;
+                        return true;
+                    }
+                    return false;
+                }
+            });
+        }
+
+        @Override
+        public Actor hit(float x, float y, boolean touchable) {
+            if (getStage() != null && y >= getStage().getHeight() - 46f && x >= getStage().getWidth() - 265f) {
+                return this;
+            }
+            return null;
         }
 
         @Override
         public void draw(Batch batch, float parentAlpha) {
+            if (getStage() == null) return;
+            float sw = getStage().getWidth();
+            float sh = getStage().getHeight();
+            setBounds(0, 0, sw, sh);
+
+            // 快捷键控制：空格暂停/继续，N 单步，1/2/3 切换倍速
+            if (Gdx.input.isKeyJustPressed(Input.Keys.SPACE)) paused = !paused;
+            if (Gdx.input.isKeyJustPressed(Input.Keys.N) && paused) stepOnceRequested = true;
+            if (Gdx.input.isKeyJustPressed(Input.Keys.NUM_1)) speedMult = 0.5f;
+            if (Gdx.input.isKeyJustPressed(Input.Keys.NUM_2)) speedMult = 1.0f;
+            if (Gdx.input.isKeyJustPressed(Input.Keys.NUM_3)) speedMult = 2.0f;
+
+            if (sr == null) sr = new ShapeRenderer();
             DungeonScreen ds = DungeonScreen.get();
-            if (ds == null || ds.getFightLog() == null) return;
-            if (sr == null) {
-                sr = new ShapeRenderer();
-            }
 
             batch.end();
             Gdx.gl.glEnable(GL20.GL_BLEND);
             sr.setProjectionMatrix(getStage().getCamera().combined);
 
-            // 1. 绘制怪物攻击意图连线（半透明红色细线）
-            Snapshot present = ds.getFightLog().getSnapshot(FightLog.Temporality.Present);
-            if (present != null) {
-                sr.begin(ShapeRenderer.ShapeType.Line);
-                sr.setColor(1f, 0.25f, 0.25f, 0.45f);
-                for (EntState hs : present.getStates(true, false)) {
-                    Ent hero = hs.getEnt();
-                    List<Ent> targeters = present.getAllTargeters(hero, true);
-                    if (targeters == null) continue;
-                    for (Ent mon : targeters) {
-                        if (mon == null || present.getState(mon).isDead()) continue;
-                        drawCenterLine(mon.getEntPanel(), hero.getEntPanel());
+            // 1. 怪物意图连线（半透明红色细线）
+            if (ds != null && ds.getFightLog() != null) {
+                Snapshot present = ds.getFightLog().getSnapshot(FightLog.Temporality.Present);
+                if (present != null) {
+                    sr.begin(ShapeRenderer.ShapeType.Line);
+                    sr.setColor(1f, 0.25f, 0.25f, 0.45f);
+                    for (EntState hs : present.getStates(true, false)) {
+                        Ent hero = hs.getEnt();
+                        List<Ent> targeters = present.getAllTargeters(hero, true);
+                        if (targeters == null) continue;
+                        for (Ent mon : targeters) {
+                            if (mon == null || present.getState(mon).isDead()) continue;
+                            drawCenterLine(mon.getEntPanel(), hero.getEntPanel());
+                        }
                     }
+                    sr.end();
                 }
-                sr.end();
             }
 
-            // 2. 绘制 AI 当前动作的高亮框与指向目标连线
+            // 2. AI 当前动作高亮框与指向连线
             Ent src = previewSrcEnt;
             Ent tgt = previewTgtEnt;
             if (src != null || tgt != null || previewIsSpell) {
@@ -108,8 +163,6 @@ public class VisualReplayLauncher {
                     Vector2 sp = srcPanel.localToStageCoordinates(new Vector2(0, 0));
                     sr.rect(sp.x - 2, sp.y - 2, srcPanel.getWidth() + 4, srcPanel.getHeight() + 4);
                 } else if (previewIsSpell) {
-                    // 法术/战术高亮屏幕中下部技能栏提示框
-                    float sw = getStage().getWidth();
                     sr.rect(sw * 0.35f, 18f, sw * 0.30f, 64f);
                 }
 
@@ -119,7 +172,6 @@ public class VisualReplayLauncher {
                     if (srcPanel != null) {
                         drawCenterLine(srcPanel, tgtPanel);
                     } else if (previewIsSpell) {
-                        float sw = getStage().getWidth();
                         Vector2 tc = tgtPanel.localToStageCoordinates(new Vector2(tgtPanel.getWidth() / 2f, tgtPanel.getHeight() / 2f));
                         sr.line(sw * 0.5f, 65f, tc.x, tc.y);
                     }
@@ -128,8 +180,32 @@ public class VisualReplayLauncher {
                 sr.end();
             }
 
+            // 3. 顶部半透明 AI 信息条与控制按钮底板
+            sr.begin(ShapeRenderer.ShapeType.Filled);
+            sr.setColor(0.05f, 0.06f, 0.10f, 0.78f);
+            sr.rect(0, sh - 44f, sw, 44f);
+            sr.setColor(paused ? new Color(0.75f, 0.35f, 0.2f, 0.9f) : new Color(0.2f, 0.55f, 0.35f, 0.9f));
+            sr.rect(sw - 260, sh - 36f, 76, 28f);
+            sr.setColor(paused ? new Color(0.25f, 0.45f, 0.75f, 0.9f) : new Color(0.25f, 0.25f, 0.3f, 0.5f));
+            sr.rect(sw - 175, sh - 36f, 66, 28f);
+            sr.setColor(0.32f, 0.36f, 0.50f, 0.9f);
+            sr.rect(sw - 100, sh - 36f, 88, 28f);
+            sr.end();
+
             Gdx.gl.glDisable(GL20.GL_BLEND);
             batch.begin();
+
+            // 4. 用游戏内置 TannFont 绘制文字
+            if (TannFont.font != null) {
+                batch.setColor(Color.GOLD);
+                TannFont.font.drawString(batch, hudStatus, 12f, sh - 18f);
+                batch.setColor(Color.WHITE);
+                TannFont.font.drawString(batch, hudDetail, 12f, sh - 34f);
+
+                TannFont.font.drawString(batch, paused ? "继续(Space)" : "暂停(Space)", sw - 256f, sh - 26f);
+                TannFont.font.drawString(batch, "单步(N)", sw - 166f, sh - 26f);
+                TannFont.font.drawString(batch, String.format("倍速 %.1fx", speedMult), sw - 92f, sh - 26f);
+            }
         }
 
         private void drawCenterLine(EntPanelCombat a, EntPanelCombat b) {
@@ -146,7 +222,7 @@ public class VisualReplayLauncher {
             System.exit(1);
         }
         Path replayPath = Paths.get(args[0]);
-        long delayMs = args.length >= 2 ? Long.parseLong(args[1]) : 800L;
+        long baseDelayMs = args.length >= 2 ? Long.parseLong(args[1]) : 800L;
 
         String raw = Files.readString(replayPath, StandardCharsets.UTF_8);
         JsonValue root = new JsonReader().parse(raw);
@@ -169,48 +245,55 @@ public class VisualReplayLauncher {
         final int[] cursor = {0};
         final boolean[] started = {false};
         final boolean[] inPreview = {false};
-        final long[] waitUntilMs = {0L};
+        final long[] lastTickMs = {0L};
+        final long[] extraWaitMs = {0L};
 
         exec.scheduleWithFixedDelay(() -> {
             if (Main.self() == null || Main.atlas == null || Main.stage == null) return;
             long now = System.currentTimeMillis();
-            if (now < waitUntilMs[0]) return;
 
             if (!started[0]) {
                 started[0] = true;
+                lastTickMs[0] = now;
                 Gdx.app.postRunnable(() -> {
                     ReplayOverlayActor overlay = new ReplayOverlayActor();
                     Main.stage.addActor(overlay);
                     overlay.toFront();
                 });
-                System.out.println("[VisualReplay] Game initialized. Starting playback...");
                 return;
             }
 
-            // 若上一回合还在播放攻击/阵亡动画，等待其自然播完
+            if (paused && !stepOnceRequested) return;
+
+            long stepInterval = (long) (Math.max(250L, baseDelayMs / 2) / speedMult) + extraWaitMs[0];
+            if (!stepOnceRequested && (now - lastTickMs[0] < stepInterval)) return;
+
+            // 等待战斗/阵亡/掷骰动画自然播完
             Phase curPhase = PhaseManager.get().getPhase();
-            if (curPhase instanceof DamagePhase || curPhase instanceof EnemyRollingPhase) {
-                return;
-            }
+            if (curPhase instanceof DamagePhase || curPhase instanceof EnemyRollingPhase) return;
+            DungeonScreen ds = DungeonScreen.get();
+            if (ds != null && ds.rollManager != null && !ds.rollManager.allDiceStopped()) return;
 
             if (cursor[0] >= events.size()) {
                 clearPreview();
-                Gdx.app.postRunnable(() -> Gdx.graphics.setTitle(title + " | [回放结束]"));
+                hudStatus = title + " | [回放结束]";
                 exec.shutdown();
                 return;
             }
+
+            extraWaitMs[0] = 0L;
+            lastTickMs[0] = now;
+            if (stepOnceRequested) stepOnceRequested = false;
 
             JsonValue ev = events.get(cursor[0]);
             String type = ev.getString("t", "");
 
             if ("TARGETING".equals(type) && ev.getInt("kind", 2) != 2) {
                 if (!inPreview[0]) {
-                    // 第一拍：高亮来源英雄/魔法并绘制指向目标连线
                     inPreview[0] = true;
                     Gdx.app.postRunnable(() -> previewEventOnRenderThread(title, ev));
                     return;
                 } else {
-                    // 第二拍：真正执行点击/攻击/施法并触发游戏内动画
                     inPreview[0] = false;
                     cursor[0]++;
                     Gdx.app.postRunnable(() -> executeEventOnRenderThread(title, ev));
@@ -219,12 +302,13 @@ public class VisualReplayLauncher {
             }
 
             cursor[0]++;
-            if ("TARGETING".equals(type) && ev.getInt("kind", 2) == 2) {
-                // END_TURN：触发真实回合结束以播放怪物攻击与阵亡动画，并多留一点动画时间
-                waitUntilMs[0] = now + Math.max(900L, delayMs);
+            if ("ROLL".equals(type) && ev.getInt("stop", 0) == 0) {
+                extraWaitMs[0] = (long) (500L / speedMult);
+            } else if ("TARGETING".equals(type) && ev.getInt("kind", 2) == 2) {
+                extraWaitMs[0] = (long) (900L / speedMult);
             }
             Gdx.app.postRunnable(() -> executeEventOnRenderThread(title, ev));
-        }, 1500L, Math.max(200L, delayMs / 2), TimeUnit.MILLISECONDS);
+        }, 1500L, 50L, TimeUnit.MILLISECONDS);
 
         Lwjgl3ApplicationConfiguration cfg = new Lwjgl3ApplicationConfiguration();
         cfg.setForegroundFPS(60);
@@ -241,13 +325,26 @@ public class VisualReplayLauncher {
         previewIsSpell = false;
     }
 
+    private static void ensureOverlayOnTop() {
+        if (Main.stage == null) return;
+        for (Actor a : Main.stage.getActors()) {
+            if (a instanceof ReplayOverlayActor) {
+                a.toFront();
+                return;
+            }
+        }
+        ReplayOverlayActor overlay = new ReplayOverlayActor();
+        Main.stage.addActor(overlay);
+        overlay.toFront();
+    }
+
     private static void previewEventOnRenderThread(String title, JsonValue ev) {
+        ensureOverlayOnTop();
         DungeonScreen ds = DungeonScreen.get();
         if (ds == null || ds.getFightLog() == null || ds.targetingManager == null) return;
         Snapshot present = ds.getFightLog().getSnapshot(FightLog.Temporality.Present);
         if (present == null) return;
 
-        // 若还在掷骰阶段，先切到出骰阶段以便高亮目标
         if (PhaseManager.get().getPhase() instanceof PlayerRollingPhase) {
             ds.confirmClicked(true);
         }
@@ -261,30 +358,32 @@ public class VisualReplayLauncher {
         previewIsSpell = (ev.getInt("kind", 0) == 1);
         previewColor = previewIsSpell ? Color.CYAN : Color.GOLD;
 
-        if (Main.stage != null) {
-            for (Actor a : Main.stage.getActors()) {
-                if (a instanceof ReplayOverlayActor) a.toFront();
-            }
-        }
-
         String text = ev.getString("text", "");
         float val = ev.getFloat("val", 0f);
         float pwin = ev.getFloat("pwin", 0f);
-        Gdx.graphics.setTitle(String.format("%s | [瞄准] V=%+.3f P_win=%.1f%% | %s", title, val, pwin * 100f, text));
+        hudStatus = String.format("[瞄准] V=%+.3f  P_win=%.1f%%", val, pwin * 100f);
+        hudDetail = text;
+        Gdx.graphics.setTitle(title + " | " + hudStatus + " | " + text);
     }
 
     private static void executeEventOnRenderThread(String title, JsonValue ev) {
         clearPreview();
+        ensureOverlayOnTop();
         String type = ev.getString("t", "");
+
         if ("STATE".equals(type)) {
             int lvl = ev.getInt("lvl", 1);
             int turn = ev.getInt("turn", 1);
             String paste = ev.getString("paste", "");
             if (!paste.isEmpty()) {
-                SaveState ss = SaveState.loadPasteModeString(paste, true);
+                // 使用 isPaste=false 按正常 Classic 模式 UI 加载（保留全部正常界面与动画）
+                SaveState ss = SaveState.loadPasteModeString(paste, false);
                 if (ss != null) {
                     ss.start();
-                    Gdx.graphics.setTitle(title + " | 第 " + lvl + " 关 Turn " + turn);
+                    ensureOverlayOnTop();
+                    hudStatus = String.format("第 %d/20 关 | Turn %d", lvl, turn);
+                    hudDetail = "新回合开始，等待 AI 决策...";
+                    Gdx.graphics.setTitle(title + " | " + hudStatus);
                 }
             }
             return;
@@ -293,16 +392,42 @@ public class VisualReplayLauncher {
         String text = ev.getString("text", "");
         float val = ev.getFloat("val", 0f);
         float pwin = ev.getFloat("pwin", 0f);
-        Gdx.graphics.setTitle(String.format("%s | V=%+.3f P_win=%.1f%% | %s", title, val, pwin * 100f, text));
-        System.out.println(String.format("[Replay] V=%+.3f P_win=%.1f%% | %s", val, pwin * 100f, text));
+        hudStatus = String.format("V=%+.3f  P_win=%.1f%%", val, pwin * 100f);
+        hudDetail = text;
+        Gdx.graphics.setTitle(title + " | " + hudStatus + " | " + text);
 
-        if (!"TARGETING".equals(type)) return;
         DungeonScreen ds = DungeonScreen.get();
-        if (ds == null || ds.getFightLog() == null || ds.targetingManager == null) return;
+        if (ds == null || ds.getFightLog() == null) return;
+
+        if ("ROLL".equals(type)) {
+            int stop = ev.getInt("stop", 0);
+            if (stop == 1) {
+                if (PhaseManager.get().getPhase() instanceof PlayerRollingPhase) {
+                    ds.confirmClicked(true);
+                }
+                return;
+            }
+            // 在真实 UI 中锁定对应骰子并播放 3D 掷骰动画
+            JsonValue lockArr = ev.get("lock");
+            Snapshot present = ds.getFightLog().getSnapshot(FightLog.Temporality.Present);
+            if (present != null && lockArr != null) {
+                List<EntState> heroes = present.getStates(true, false);
+                int idx = 0;
+                for (JsonValue lv = lockArr.child; lv != null && idx < heroes.size(); lv = lv.next, idx++) {
+                    boolean lock = lv.asInt() == 1;
+                    heroes.get(idx).getEnt().getDie().setState(lock ? Die.DieState.Locked : Die.DieState.Stopped);
+                }
+            }
+            if (ds.rollManager != null) {
+                ds.rollManager.requestPlayerRoll();
+            }
+            return;
+        }
+
+        if (!"TARGETING".equals(type) || ds.targetingManager == null) return;
 
         int kind = ev.getInt("kind", 2);
         if (kind == 2) {
-            // 触发真实结束回合，完整播放怪物攻击与英雄/怪物阵亡动画
             if (PhaseManager.get().getPhase() instanceof PlayerRollingPhase) {
                 ds.confirmClicked(true);
             }

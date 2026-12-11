@@ -48,6 +48,7 @@ class SNDGymEnv:
             "num_hero_cols": int(hello["num_hero_cols"]),
             "num_ent_sizes": int(hello["num_ent_sizes"]),
         }
+        self.eff_names: list[str] = list(hello.get("eff_names", []))
 
     # 发送一条 JSON 指令并读取服务端返回的一行结果
     def _rpc(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -89,6 +90,9 @@ class SNDGymEnv:
     # 人类可读战报专用：获取当前局面的中文名称、动作描述及原版游戏 SaveState 粘贴码
     def get_trace_labels(self) -> dict[str, Any]:
         return self._rpc({"cmd": "trace_labels"})
+
+    def get_loadout_summary(self) -> str:
+        return str(self._rpc({"cmd": "loadout_summary"}).get("summary", ""))
 
     def close(self) -> None:
         if self.proc.poll() is None:

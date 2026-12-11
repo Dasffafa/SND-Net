@@ -177,15 +177,79 @@ def save_recorded_trace(
     return p
 
 
+def format_eff_short(eff: dict | None, eff_names: list[str]) -> str:
+    if not eff:
+        return "无"
+    t_idx = int(eff.get("t", 0))
+    val = int(eff.get("v", 0))
+    t_name = eff_names[t_idx] if 0 <= t_idx < len(eff_names) else f"Eff#{t_idx}"
+    if t_name == "空白" or val == 0:
+        return t_name
+    return f"{t_name}({val})"
+
+
+def describe_action_from_obs(
+    obs_raw: dict,
+    labels: dict,
+    eff_names: list[str],
+    act_idx: int,
+) -> str:
+    phase = obs_raw["phase"]
+    act_descs = labels.get("action_descs", [])
+    if phase in ("PARTY_SELECT", "LEVEL_END_HERO", "LEVEL_END_ITEM"):
+        return clean_tag(act_descs[act_idx]) if act_idx < len(act_descs) else f"选项#{act_idx}"
+
+    actions = obs_raw.get("actions", [])
+    if not (0 <= act_idx < len(actions)):
+        return f"动作#{act_idx}"
+    act = actions[act_idx]
+    kind = int(act["kind"])
+    if kind == 2:
+        return "结束回合"
+
+    h_names = labels.get("hero_names", [])
+    m_names = labels.get("monster_names", [])
+    ab_names = labels.get("ability_names", [])
+    heroes = obs_raw.get("heroes", [])
+    abilities = obs_raw.get("abilities", [])
+
+    src_idx = int(act["src_idx"])
+    if kind == 0:  # USE_DIE
+        h_name = clean_tag(h_names[src_idx]) if src_idx < len(h_names) else f"英雄#{src_idx}"
+        eff_str = "?"
+        if src_idx < len(heroes):
+            up_i = int(heroes[src_idx].get("up_idx", 0))
+            sides = heroes[src_idx].get("sides", [])
+            if 0 <= up_i < len(sides):
+                eff_str = format_eff_short(sides[up_i], eff_names)
+        src_str = f"骰子[{h_name}: {eff_str}]"
+    else:  # CAST_ABILITY
+        ab_name = clean_tag(ab_names[src_idx]) if src_idx < len(ab_names) else f"技能#{src_idx}"
+        eff_str = format_eff_short(abilities[src_idx].get("eff"), eff_names) if src_idx < len(abilities) else "?"
+        src_str = f"施放{ab_name}({eff_str})"
+
+    tt = int(act["tgt_type"])
+    ti = int(act["tgt_idx"])
+    if tt == 1:
+        tgt_str = clean_tag(h_names[ti]) if 0 <= ti < len(h_names) else f"英雄#{ti}"
+        return f"{src_str} -> 友方[{tgt_str}]"
+    if tt == 2:
+        tgt_str = clean_tag(m_names[ti]) if 0 <= ti < len(m_names) else f"怪物#{ti}"
+        return f"{src_str} -> 敌方[{tgt_str}]"
+    return f"{src_str} -> 无目标/全体"
+
+
 def format_trace_step(
     obs_raw: dict,
     labels: dict,
+    eff_names: list[str],
     step_idx: int,
     val: float,
     pwin: float,
     action_text: str,
     last_level: int,
     last_turn: int,
+    last_phase: str = "",
 ) -> tuple[list[str], int, int]:
     out: list[str] = []
     lvl = int(obs_raw.get("level", 1))
@@ -196,6 +260,8 @@ def format_trace_step(
         last_level = lvl
         last_turn = -1
         out.append(f"\n==================== 第 {lvl}/20 关 ====================")
+
+    if phase in ("ROLLING", "TARGETING") and last_phase not in ("ROLLING", "TARGETING"):
         paste = labels.get("paste_str", "")
         if paste:
             out.append(f"> **原版游戏粘贴导入码 (Paste Mode)**:\n> `{paste}`\n")
@@ -207,15 +273,19 @@ def format_trace_step(
         m_names = labels.get("monster_names", [])
         for i, h in enumerate(obs_raw.get("heroes", [])):
             h_name = clean_tag(h_names[i]) if i < len(h_names) else f"Hero#{i}"
+            up_i = int(h.get("up_idx", 0))
+            sides = h.get("sides", [])
+            side_str = format_eff_short(sides[up_i], eff_names) if 0 <= up_i < len(sides) else "?"
             status = "阵亡" if h["dead"] else f"HP={h['hp']}/{h['max_hp']} 盾={h['shields']} 预计受击={h['incoming']}"
             lock_tag = " [已锁]" if h.get("locked") else ""
-            out.append(f"  英雄 {i}: {h_name:<12} | {status:<28}{lock_tag}")
+            out.append(f"  英雄 {i}: {h_name:<12} | {status:<28} | 当前面: {side_str}{lock_tag}")
         for i, m in enumerate(obs_raw.get("monsters", [])):
             m_name = clean_tag(m_names[i]) if i < len(m_names) else f"Monster#{i}"
+            int_str = format_eff_short(m.get("up_eff"), eff_names)
             tgt = m["tgt_hero"]
             tgt_str = clean_tag(h_names[tgt]) if 0 <= tgt < len(h_names) else "无/全体"
             status = "已死亡/逃跑" if m["dead"] else f"HP={m['hp']}/{m['max_hp']} 盾={m['shields']}"
-            out.append(f"  怪物 {i}: {m_name:<12} | {status:<20} | 目标[{tgt_str}]")
+            out.append(f"  怪物 {i}: {m_name:<12} | {status:<20} | 意图: {int_str} -> 目标[{tgt_str}]")
 
     out.append(f"  [Step {step_idx:3d} {phase}] {action_text}  (V={val:+.4f}, P_win={pwin*100:.1f}%)")
     return out, last_level, last_turn

@@ -14,7 +14,14 @@ import torch.nn.functional as F
 from torch.distributions import Bernoulli, Categorical
 
 from snd_net.env import SNDGymEnv
-from snd_net.eval_replay import format_trace_step, generate_replay_from_model, save_recorded_trace
+from snd_net.eval_replay import (
+    clean_tag,
+    describe_action_from_obs,
+    format_eff_short,
+    format_trace_step,
+    generate_replay_from_model,
+    save_recorded_trace,
+)
 from snd_net.model import ModelConfig, SNDEntityTransformer
 from snd_net.tokenizer import EncodedObs, PHASE_TO_ID, collate_obs, encode_obs
 
@@ -137,8 +144,10 @@ def run_training(args: argparse.Namespace) -> None:
     ep_trace_lines: list[list[str]] = [[] for _ in range(n_envs)]
     ep_trace_lvl: list[int] = [-1 for _ in range(n_envs)]
     ep_trace_turn: list[int] = [-1 for _ in range(n_envs)]
+    ep_trace_phase: list[str] = ["" for _ in range(n_envs)]
     ep_trace_step: list[int] = [0 for _ in range(n_envs)]
     ep_cached_labels: list[dict] = [{} for _ in range(n_envs)]
+    eff_names = envs[0].eff_names
     best_ep_id = -1
     best_ep_trace: list[str] = []
     ep_wins = 0
@@ -171,7 +180,10 @@ def run_training(args: argparse.Namespace) -> None:
                     val = float(vals[e_i])
                     pwin = float(pwins[e_i])
                     lvl = int(obs_raw_list[e_i].get("level", 1))
-                    if lvl != ep_trace_lvl[e_i]:
+                    phase_cur = obs_raw_list[e_i]["phase"]
+                    if phase_cur in ("PARTY_SELECT", "LEVEL_END_HERO", "LEVEL_END_ITEM") or (
+                        phase_cur in ("ROLLING", "TARGETING") and ep_trace_phase[e_i] not in ("ROLLING", "TARGETING")
+                    ):
                         ep_cached_labels[e_i] = envs[e_i].get_trace_labels()
 
                     if is_roll:
@@ -188,7 +200,22 @@ def run_training(args: argparse.Namespace) -> None:
                             ls_t = torch.from_numpy(lock_sample).float().to(device)
                             lp += float((lock_dist.log_prob(ls_t) * alive_t).sum().item())
 
-                        act_text = "停止重掷" if stop_act else f"重掷 lock={lock_sample.tolist()}"
+                        h_names = ep_cached_labels[e_i].get("hero_names", [])
+                        heroes_cur = obs_raw_list[e_i].get("heroes", [])
+                        if stop_act:
+                            locked_names = [clean_tag(h_names[hi]) for hi, hh in enumerate(heroes_cur) if hh.get("locked") and hi < len(h_names)]
+                            act_text = f"停止重掷 ({'已锁: ' + ', '.join(locked_names) if locked_names else '当前无锁骰'})"
+                        else:
+                            parts = []
+                            for hi in range(len(lock_sample)):
+                                if not alive[hi]:
+                                    continue
+                                hn = clean_tag(h_names[hi]) if hi < len(h_names) else f"Hero#{hi}"
+                                up_i = int(heroes_cur[hi].get("up_idx", 0))
+                                sides = heroes_cur[hi].get("sides", [])
+                                sd = format_eff_short(sides[up_i], eff_names) if 0 <= up_i < len(sides) else "?"
+                                parts.append(f"{hn}:{'锁' if lock_sample[hi] else '重掷'}({sd})")
+                            act_text = f"重掷 [{', '.join(parts)}]"
                         next_raw, reward, done, info = envs[e_i].step_rolling(lock_sample.tolist(), stop_act)
                         act_idx = 0
                     else:
@@ -197,7 +224,7 @@ def run_training(args: argparse.Namespace) -> None:
                         lp = float(dist.log_prob(torch.tensor(act_idx, device=device)).item())
                         stop_act = 0
                         lock_sample = np.zeros(len(enc.hero_alive_mask), dtype=np.int64)
-                        act_text = f"动作 #{act_idx}"
+                        act_text = describe_action_from_obs(obs_raw_list[e_i], ep_cached_labels[e_i], eff_names, act_idx)
                         next_raw, reward, done, info = envs[e_i].step_action(act_idx)
 
                         # 方案2：进入新战斗且存在多个候选配装时，由价值头直接选最优配装
@@ -208,13 +235,15 @@ def run_training(args: argparse.Namespace) -> None:
                                 cand_vals = model(cand_batch)["value"]
                                 best_loadout = int(cand_vals.argmax().item())
                                 next_raw = envs[e_i].select_loadout(best_loadout)
-                                act_text += f" | 方案2选用配装#{best_loadout}"
+                                summary = envs[e_i].get_loadout_summary()
+                                act_text += f" | 方案2选用配装#{best_loadout}" + (f" ({summary})" if summary else "")
 
                     ep_trace_step[e_i] += 1
                     step_lines, ep_trace_lvl[e_i], ep_trace_turn[e_i] = format_trace_step(
-                        obs_raw_list[e_i], ep_cached_labels[e_i], ep_trace_step[e_i],
-                        val, pwin, act_text, ep_trace_lvl[e_i], ep_trace_turn[e_i],
+                        obs_raw_list[e_i], ep_cached_labels[e_i], eff_names, ep_trace_step[e_i],
+                        val, pwin, act_text, ep_trace_lvl[e_i], ep_trace_turn[e_i], ep_trace_phase[e_i],
                     )
+                    ep_trace_phase[e_i] = phase_cur
                     ep_trace_lines[e_i].extend(step_lines)
 
                     ep_returns[e_i] += reward
@@ -279,6 +308,7 @@ def run_training(args: argparse.Namespace) -> None:
                         ep_trace_lines[e_i].clear()
                         ep_trace_lvl[e_i] = -1
                         ep_trace_turn[e_i] = -1
+                        ep_trace_phase[e_i] = ""
                         ep_trace_step[e_i] = 0
                         ep_seeds[e_i] = args.seed + ep_ids[e_i] * 131 + e_i
                         obs_raw_list[e_i] = envs[e_i].reset(seed=ep_seeds[e_i])

@@ -171,6 +171,8 @@ public class HeadlessGymServer {
                 }
                 return buildObsJson();
             }
+            case "loadout_summary":
+                return "{\"summary\":" + jsonStr(buildPartyLoadoutSummary()) + "}";
             case "trace_labels":
                 return buildTraceLabelsJson();
             case "quit":
@@ -181,11 +183,20 @@ public class HeadlessGymServer {
     }
 
     private String buildHelloJson() {
+        EffType[] ets = EffType.values();
+        StringBuilder eb = new StringBuilder();
+        eb.append('[');
+        for (int i = 0; i < ets.length; i++) {
+            if (i > 0) eb.append(',');
+            eb.append(jsonStr(ets[i].name()));
+        }
+        eb.append(']');
         return "{\"ok\":true"
-                + ",\"num_eff_types\":" + EffType.values().length
+                + ",\"num_eff_types\":" + ets.length
                 + ",\"num_keywords\":" + Keyword.values().length
                 + ",\"num_hero_cols\":" + HeroCol.values().length
                 + ",\"num_ent_sizes\":" + EntSize.values().length
+                + ",\"eff_names\":" + eb
                 + "}";
     }
 
@@ -810,6 +821,23 @@ public class HeadlessGymServer {
         sb.append("]}");
     }
 
+    private String buildPartyLoadoutSummary() {
+        if (ctrl == null || ctrl.getContext() == null || ctrl.getContext().getParty() == null) return "";
+        StringBuilder sb = new StringBuilder();
+        for (Hero h : ctrl.getContext().getParty().getHeroes()) {
+            List<Item> its = h.getItems();
+            if (its == null || its.isEmpty()) continue;
+            if (sb.length() > 0) sb.append(", ");
+            sb.append(stripTags(h.getName(true))).append(":[");
+            for (int i = 0; i < its.size(); i++) {
+                if (i > 0) sb.append('+');
+                sb.append(stripTags(its.get(i).getName()));
+            }
+            sb.append(']');
+        }
+        return sb.toString();
+    }
+
     // 导出人类可读的实体名称、骰面效果描述、动作文本以及原版游戏 SaveState 粘贴码
     private String buildTraceLabelsJson() {
         String phase = getCurrentPhaseName();
@@ -902,6 +930,22 @@ public class HeadlessGymServer {
                 if (i > 0) sb.append(',');
                 Choosable c = opts.get(i);
                 sb.append(jsonStr(c.getName() + " (T" + c.getTier() + ") - " + c.describe()));
+            }
+        }
+        sb.append(']');
+
+        // 3.5 可用技能名称（法术/战术标题，与 abilities 顺序一致）
+        sb.append(",\"ability_names\":[");
+        if (present != null && ("ROLLING".equals(phase) || "TARGETING".equals(phase))) {
+            List<TP<Ability, Boolean>> abilities = SpellUtils.getAvailableSpells(present);
+            int aIdx = 0;
+            for (TP<Ability, Boolean> tp : abilities) {
+                Ability ab = tp.a;
+                if (!present.isAbilityAvailable(ab)) continue;
+                if (aIdx > 0) sb.append(',');
+                aIdx++;
+                String tag = (ab instanceof Tactic) ? "[战术]" : "[法术]";
+                sb.append(jsonStr(tag + ab.getTitle()));
             }
         }
         sb.append(']');

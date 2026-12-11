@@ -111,6 +111,26 @@ def evaluate_policy_step(
     return log_probs, entropies, out
 
 
+# 在 save-dir 中查找 update 编号最大的 checkpoint；没有匹配命名时退回最新文件
+def find_latest_checkpoint(save_dir: Path | str) -> Path | None:
+    d = Path(save_dir)
+    if not d.is_dir():
+        return None
+    latest: Path | None = None
+    latest_update = -1
+    for p in d.glob("snd_net_u*.pt"):
+        try:
+            upd = int(p.stem.rsplit("_u", 1)[-1])
+        except ValueError:
+            continue
+        if upd > latest_update:
+            latest_update, latest = upd, p
+    if latest is None:
+        candidates = sorted(d.glob("*.pt"), key=lambda p: p.stat().st_mtime, reverse=True)
+        latest = candidates[0] if candidates else None
+    return latest
+
+
 # 主训练循环：多环境并行采样 -> GAE 与辅助目标回填 -> PPO + Aux 反向传播更新
 def run_training(args: argparse.Namespace) -> None:
     device = torch.device("cuda" if (torch.cuda.is_available() and not args.cpu) else "cpu")
@@ -121,12 +141,30 @@ def run_training(args: argparse.Namespace) -> None:
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, eps=1e-5, weight_decay=1e-4)
 
     start_update = 1
+    resume_path: Path | None = None
+    explicit_resume = False
     if args.resume:
-        ckpt = torch.load(args.resume, map_location=device, weights_only=True)
+        resume_arg = args.resume.strip()
+        if resume_arg.lower() in ("auto", "latest"):
+            resume_path = find_latest_checkpoint(args.save_dir)
+        else:
+            explicit_resume = True
+            candidate = Path(resume_arg)
+            resume_path = find_latest_checkpoint(candidate) if candidate.is_dir() else candidate
+    elif args.auto_resume:
+        resume_path = find_latest_checkpoint(args.save_dir)
+
+    if resume_path is not None and resume_path.exists():
+        ckpt = torch.load(resume_path, map_location=device, weights_only=True)
         model.load_state_dict(ckpt["model"])
-        optimizer.load_state_dict(ckpt["optimizer"])
+        if "optimizer" in ckpt:
+            optimizer.load_state_dict(ckpt["optimizer"])
         start_update = int(ckpt.get("update", 0)) + 1
-        print(f"[SND-Net] Resumed from {args.resume} (next update={start_update})")
+        print(f"[SND-Net] Resumed from {resume_path} (next update={start_update})")
+    elif explicit_resume:
+        raise FileNotFoundError(f"checkpoint not found: {resume_path}")
+    elif args.auto_resume or args.resume:
+        print(f"[SND-Net] No checkpoint found in {args.save_dir}, starting fresh")
 
     if args.save_dir:
         Path(args.save_dir).mkdir(parents=True, exist_ok=True)
@@ -532,7 +570,13 @@ def main() -> None:
     p.add_argument("--save-dir", type=str, default="checkpoints")
     p.add_argument("--save-every", type=int, default=500)
     p.add_argument("--replay-dir", type=str, default="replays")
-    p.add_argument("--resume", type=str, default="")
+    p.add_argument("--resume", type=str, default="", help="checkpoint 路径、目录，或 auto/latest")
+    p.add_argument(
+        "--auto-resume",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="未指定 --resume 时自动从 save-dir 的 update 最大 checkpoint 续训",
+    )
     args = p.parse_args()
     run_training(args)
 

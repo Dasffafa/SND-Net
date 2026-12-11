@@ -53,10 +53,11 @@ Windows PowerShell（本机默认用法）：
 chcp 65001 > $null
 $env:SND_GAME_DIR = "C:\Users\pc\SND-Net\snd"
 javac -cp "$env:SND_GAME_DIR" -d build envs/VisualReplayLauncher.java
-& "$env:JAVA_HOME\bin\java.exe" -Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8 -cp "build;$env:SND_GAME_DIR" VisualReplayLauncher "replays\best_lvl10_u5.replay.json" 700
+& "$env:JAVA_HOME\bin\java.exe" "-Dfile.encoding=UTF-8" "-Dstdout.encoding=UTF-8" "-Dstderr.encoding=UTF-8" -cp "build;$env:SND_GAME_DIR" VisualReplayLauncher "replays\best_lvl10_u5.replay.json" 700
 ```
 
 - 最后一个参数 `700` 是每步基础间隔毫秒数，播放时可用 `1`/`2`/`3` 切换 0.5x/1x/2x 倍速。
 - 快捷键：`Space` 暂停/继续，`N` 单步，`1`/`2`/`3` 切换倍速。
 - 窗口标题栏实时显示 `V(s)`、`P_win` 和当前 AI 动作。
 - Windows 需使用 JDK 17+（`JAVA_HOME` 指向它），classpath 分隔符为 `;`；启动器已强制使用支持中文的 `DinkieBitmap-9px` 字体。
+- Windows PowerShell 5.1 中每个 `-D...` 参数必须加引号，否则会被拆分导致 `ClassNotFoundException`。

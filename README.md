@@ -15,11 +15,12 @@ export SND_GAME_DIR=/path/to/snd
 javac -cp "$SND_GAME_DIR" -d build envs/HeadlessBattleController.java envs/HeadlessGymServer.java
 ```
 
-### 2. 启动训练（RTX 4060 推荐预设）
+### 2. 启动训练（RTX 4050/4060 推荐预设，开启多环境并行采样）
 ```bash
 SND_GAME_DIR="$SND_GAME_DIR" python3 -u -m snd_net.train_ppo \
   --preset rtx4060 \
-  --rollout-steps 1024 \
+  --num-envs 6 \
+  --rollout-steps 2048 \
   --minibatch 256 \
   --updates 10000 \
   --save-dir checkpoints \
@@ -28,7 +29,7 @@ SND_GAME_DIR="$SND_GAME_DIR" python3 -u -m snd_net.train_ppo \
 中断后断点续训：
 ```bash
 SND_GAME_DIR="$SND_GAME_DIR" python3 -u -m snd_net.train_ppo \
-  --preset rtx4060 --resume checkpoints/snd_net_u2000.pt --updates 10000
+  --preset rtx4060 --num-envs 6 --rollout-steps 2048 --minibatch 256 --resume checkpoints/snd_net_u2000.pt --updates 10000
 ```
 
 ### 3. 生成人类可读复盘与原版游戏 Paste 导入码

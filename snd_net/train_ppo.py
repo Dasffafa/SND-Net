@@ -14,6 +14,7 @@ import torch.nn.functional as F
 from torch.distributions import Bernoulli, Categorical
 
 from snd_net.env import SNDGymEnv
+from snd_net.eval_replay import generate_replay_from_model
 from snd_net.model import ModelConfig, SNDEntityTransformer
 from snd_net.tokenizer import EncodedObs, PHASE_TO_ID, collate_obs, encode_obs
 
@@ -140,6 +141,7 @@ def run_training(args: argparse.Namespace) -> None:
     steps_per_env = max(1, args.rollout_steps // n_envs)
 
     for update in range(start_update, args.updates + 1):
+        prev_max_lvl = max_level_seen
         t0 = time.time()
         per_env_records: list[list[StepRecord]] = [[] for _ in range(n_envs)]
         completed_ep_rets: list[float] = []
@@ -344,9 +346,24 @@ def run_training(args: argparse.Namespace) -> None:
             f"v={total_v_loss/n_mb:.4f} ent={total_ent/n_mb:.3f} ret={ret_str} "
             f"alpha={model.item_prior_alpha.item():.3f} wins={ep_wins} losses={ep_losses} max_lvl={max_level_seen}"
         )
-        if args.save_dir and (update % args.save_every == 0 or update == args.updates):
+        is_ckpt = bool(args.save_dir and (update % args.save_every == 0 or update == args.updates))
+        broke_record = max_level_seen > prev_max_lvl
+        if is_ckpt:
             ckpt_path = Path(args.save_dir) / f"snd_net_u{update}.pt"
             torch.save({"model": model.state_dict(), "optimizer": optimizer.state_dict(), "update": update}, ckpt_path)
+        if broke_record or is_ckpt:
+            tag = f"best_lvl{max_level_seen}_u{update}" if broke_record else f"ckpt_u{update}"
+            replay_path = Path(args.replay_dir) / f"{tag}.md"
+            generate_replay_from_model(
+                model=model,
+                device=device,
+                difficulty=args.difficulty,
+                seed=args.seed + 1001,
+                out_path=replay_path,
+                header_title=f"SND-Net 自动复盘 ({tag}, max_lvl={max_level_seen})",
+                quiet=True,
+            )
+            print(f"  -> [Replay saved] {replay_path}")
 
     for env in envs:
         env.close()
@@ -368,6 +385,7 @@ def main() -> None:
     p.add_argument("--cpu", action="store_true")
     p.add_argument("--save-dir", type=str, default="checkpoints")
     p.add_argument("--save-every", type=int, default=500)
+    p.add_argument("--replay-dir", type=str, default="replays")
     p.add_argument("--resume", type=str, default="")
     args = p.parse_args()
     run_training(args)

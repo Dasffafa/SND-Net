@@ -13,6 +13,16 @@ DEFAULT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SND_DIR = Path(os.environ.get("SND_GAME_DIR", "/home/thecatist/thecatist/snd"))
 
 
+# 选择可用的 java 可执行文件：优先 JAVA_HOME（避免 PATH 中旧版 JDK）
+def _default_java_bin() -> str:
+    java_home = os.environ.get("JAVA_HOME")
+    if java_home:
+        candidate = Path(java_home) / "bin" / ("java.exe" if os.name == "nt" else "java")
+        if candidate.exists():
+            return str(candidate)
+    return "java"
+
+
 class SNDGymEnv:
     """Single headless Slice & Dice environment backed by a Java subprocess."""
 
@@ -21,7 +31,7 @@ class SNDGymEnv:
         snd_net_dir: Path | str = DEFAULT_ROOT,
         snd_game_dir: Path | str = DEFAULT_SND_DIR,
         difficulty: int = 2,
-        java_bin: str = "java",
+        java_bin: str = _default_java_bin(),
     ) -> None:
         self.snd_net_dir = Path(snd_net_dir)
         self.snd_game_dir = Path(snd_game_dir)
@@ -36,6 +46,7 @@ class SNDGymEnv:
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
+            encoding="utf-8",
             bufsize=1,
             cwd=str(self.snd_net_dir),
         )

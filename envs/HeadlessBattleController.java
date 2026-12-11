@@ -251,8 +251,10 @@ public class HeadlessBattleController {
         fallback.originalWidth = 16;
         fallback.originalHeight = 16;
 
-        Main.atlas = buildHeadlessAtlas("/home/thecatist/thecatist/snd/2d/atlas_image.atlas", dummyTex, fallback, unsafe);
-        Main.atlas_big = buildHeadlessAtlas("/home/thecatist/thecatist/snd/2dBig/atlas_image.atlas", dummyTex, fallback, unsafe);
+        String gameDir = System.getenv("SND_GAME_DIR");
+        if (gameDir == null || gameDir.isEmpty()) gameDir = "/home/thecatist/thecatist/snd";
+        Main.atlas = buildHeadlessAtlas(new java.io.File(gameDir, "2d/atlas_image.atlas").getAbsolutePath(), dummyTex, fallback, unsafe);
+        Main.atlas_big = buildHeadlessAtlas(new java.io.File(gameDir, "2dBig/atlas_image.atlas").getAbsolutePath(), dummyTex, fallback, unsafe);
         Main.atlas_3d = Main.atlas;
     }
 

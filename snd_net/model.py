@@ -125,6 +125,7 @@ class SNDEntityTransformer(nn.Module):
         self.side_pos_emb = nn.Embedding(6, d // 4)
         self.up_flag_emb = nn.Embedding(2, d // 4)
         self.side_proj = nn.Linear(d + d // 2, d)
+        self.hero_up_proj = nn.Linear(d, d)
         self.hero_proj = nn.Linear(NUM_HERO_SCALARS + d // 4 + d // 4 + d + d // 2, d)
 
         # Monster encoder
@@ -191,6 +192,8 @@ class SNDEntityTransformer(nn.Module):
         is_up = (side_idx == batch["hero_up_idx"].unsqueeze(-1)).long()
         side_feat = torch.cat([side_enc, self.side_pos_emb(side_idx), self.up_flag_emb(is_up)], dim=-1)
         hero_sides_pool = F.gelu(self.side_proj(side_feat)).mean(dim=2)  # [B, T, d]
+        up_gather = batch["hero_up_idx"].view(B, T, 1, 1).expand(-1, -1, 1, d)
+        hero_up_eff = torch.gather(side_enc, 2, up_gather).squeeze(2)  # [B, T, d] 无稀释的当前朝上面
         hero_traits_pool = self._pool_traits(batch["hero_traits"], batch["hero_trait_mask"])
         hero_in = torch.cat(
             [
@@ -202,7 +205,7 @@ class SNDEntityTransformer(nn.Module):
             ],
             dim=-1,
         )
-        h_tok = F.gelu(self.hero_proj(hero_in))
+        h_tok = F.gelu(self.hero_proj(hero_in)) + self.hero_up_proj(hero_up_eff)
 
         # 3. 怪物 Token 编码（基础属性 + 当前意图 + 特质 + 攻击目标英雄指针）
         mon_up = self.eff_enc(
@@ -224,7 +227,7 @@ class SNDEntityTransformer(nn.Module):
         a_tok = F.gelu(self.ab_proj(torch.cat([batch["ab_scalars"], ab_eff], dim=-1)))
         c_idx = batch["ab_cost_toks"]  # [B, T, K]
         c_flat = c_idx.view(B, -1).unsqueeze(-1).expand(-1, -1, d)
-        c_feats = torch.gather(h_tok, 1, c_flat).view(B, T, -1, d)
+        c_feats = torch.gather(hero_up_eff, 1, c_flat).view(B, T, -1, d)
         c_mask = batch["ab_cost_mask"].unsqueeze(-1)
         c_pool = (c_feats * c_mask).sum(dim=2)
         a_tok = a_tok + self.ab_cost_heroes_proj(c_pool) * (c_mask.any(dim=2))

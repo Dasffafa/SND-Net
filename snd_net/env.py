@@ -29,7 +29,7 @@ class SNDGymEnv:
         self.build_dir = self.snd_net_dir / "build"
 
         # 启动 Java 无头服务端进程并完成枚举维度握手
-        classpath = f"{self.build_dir}:{self.snd_game_dir}"
+        classpath = f"{self.build_dir}{os.pathsep}{self.snd_game_dir}"
         self.proc = subprocess.Popen(
             [java_bin, "-cp", classpath, "HeadlessGymServer"],
             stdin=subprocess.PIPE,

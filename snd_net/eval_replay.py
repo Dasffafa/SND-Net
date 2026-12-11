@@ -164,112 +164,61 @@ def generate_replay_from_model(
     return None
 
 
-# 按训练时实际记录到的 (seed, actions) 精确回放破纪录那一局，保证复盘关卡与录像完全一致
-def replay_recorded_episode(
-    model: SNDEntityTransformer,
-    device: torch.device,
-    difficulty: int,
-    seed: int,
-    recorded_actions: list[tuple],
+# 直接将训练过程中记录下的破纪录完整轨迹格式化为人类可读复盘（零重放 RNG 偏差）
+def save_recorded_trace(
+    trace_lines: list[str],
     out_path: str | Path,
-    header_title: str = "SND-Net 破纪录对局精确回放",
+    header_title: str,
 ) -> Path:
-    was_training = model.training
-    model.eval()
-    env = SNDGymEnv(difficulty=difficulty)
-    obs_raw = env.reset(seed=seed)
-    lines: list[str] = [f"# {header_title}", ""]
-
-    last_level = -1
-    last_turn = -1
-    total_reward = 0.0
-    step_idx = 0
-
-    try:
-        for act in recorded_actions:
-            kind = act[0]
-            if kind == "LOADOUT":
-                obs_raw = env.select_loadout(int(act[1]))
-                lines.append(f"  [方案2 Value Reranking] ==> 选用 方案{int(act[1])}")
-                continue
-
-            labels = env.get_trace_labels()
-            enc = encode_obs(obs_raw)
-            batch = collate_obs([enc], device)
-            with torch.no_grad():
-                out = model(batch)
-                val = float(out["value"][0].item())
-                pwin = float(torch.sigmoid(out["pwin_logit"][0]).item())
-
-            lvl = int(obs_raw.get("level", 1))
-            turn = int(obs_raw.get("turn", 0))
-            phase = obs_raw["phase"]
-
-            if lvl != last_level:
-                last_level = lvl
-                last_turn = -1
-                lines.append(f"\n==================== 第 {lvl}/20 关 ====================")
-                paste = labels.get("paste_str", "")
-                if paste:
-                    lines.append(f"> **原版游戏粘贴导入码 (Paste Mode)**:\n> `{paste}`\n")
-
-            if turn != last_turn and phase in ("ROLLING", "TARGETING"):
-                last_turn = turn
-                lines.append(f"--- [Turn {turn}] 魔力 {obs_raw['mana']}/{obs_raw['max_mana']} | 重掷剩余 {obs_raw['rerolls']} | AI局面估值 V={val:+.4f} ---")
-                for i, h in enumerate(obs_raw["heroes"]):
-                    h_name = clean_tag(labels["hero_names"][i]) if i < len(labels["hero_names"]) else f"Hero#{i}"
-                    h_side = clean_tag(labels["hero_up_descs"][i]) if i < len(labels["hero_up_descs"]) else "?"
-                    status = "阵亡" if h["dead"] else f"HP={h['hp']}/{h['max_hp']} 盾={h['shields']} 预计受击={h['incoming']}"
-                    lock_tag = " [已锁]" if h.get("locked") else ""
-                    lines.append(f"  英雄 {i}: {h_name:<12} | {status:<28} | 当前面: {h_side}{lock_tag}")
-                for i, m in enumerate(obs_raw["monsters"]):
-                    m_name = clean_tag(labels["monster_names"][i]) if i < len(labels["monster_names"]) else f"Monster#{i}"
-                    m_int = clean_tag(labels["monster_intents"][i]) if i < len(labels["monster_intents"]) else "?"
-                    tgt = m["tgt_hero"]
-                    tgt_str = clean_tag(labels["hero_names"][tgt]) if 0 <= tgt < len(labels["hero_names"]) else "无/全体"
-                    status = "已死亡/逃跑" if m["dead"] else f"HP={m['hp']}/{m['max_hp']} 盾={m['shields']}"
-                    lines.append(f"  怪物 {i}: {m_name:<12} | {status:<20} | 意图: {m_int} -> 目标[{tgt_str}]")
-
-            step_idx += 1
-            if kind == "ROLL":
-                _, lock_mask, stop_act = act
-                already_locked = [
-                    clean_tag(labels["hero_names"][i])
-                    for i, h in enumerate(obs_raw["heroes"])
-                    if h.get("locked") and i < len(labels["hero_names"])
-                ]
-                if stop_act:
-                    cur_lock_str = f"已锁: {', '.join(already_locked)}" if already_locked else "当前无锁骰"
-                    lines.append(f"  [Step {step_idx:3d} ROLLING] 停止重掷 ({cur_lock_str})")
-                else:
-                    lock_str = ", ".join(
-                        f"{clean_tag(labels['hero_names'][i])}:{'锁' if lock_mask[i] else '重掷'}"
-                        for i in range(len(lock_mask))
-                        if i < len(labels["hero_names"]) and enc.hero_alive_mask[i]
-                    )
-                    lines.append(f"  [Step {step_idx:3d} ROLLING] 重掷 [{lock_str}]")
-                obs_raw, reward, done, info = env.step_rolling(lock_mask, stop_act)
-            else:
-                act_idx = int(act[1])
-                act_descs = labels.get("action_descs", [])
-                chosen_desc = clean_tag(act_descs[act_idx]) if act_idx < len(act_descs) else f"Act#{act_idx}"
-                lines.append(f"  [Step {step_idx:3d} {phase}] 执行: {chosen_desc}  (V={val:+.4f}, P_win={pwin*100:.1f}%)")
-                obs_raw, reward, done, info = env.step_action(act_idx)
-
-            total_reward += reward
-            if done:
-                win_str = "胜利通关!" if info.get("victory") else f"止步第 {info.get('level', last_level)} 关"
-                lines.append(f"\n==================== 对局结束: {win_str} | 总步数={step_idx} | 累计奖励={total_reward:+.4f} ====================")
-                break
-    finally:
-        env.close()
-        if was_training:
-            model.train()
-
     p = Path(out_path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    content = [f"# {header_title}", ""] + trace_lines
+    p.write_text("\n".join(content) + "\n", encoding="utf-8")
     return p
+
+
+def format_trace_step(
+    obs_raw: dict,
+    labels: dict,
+    step_idx: int,
+    val: float,
+    pwin: float,
+    action_text: str,
+    last_level: int,
+    last_turn: int,
+) -> tuple[list[str], int, int]:
+    out: list[str] = []
+    lvl = int(obs_raw.get("level", 1))
+    turn = int(obs_raw.get("turn", 0))
+    phase = obs_raw["phase"]
+
+    if lvl != last_level:
+        last_level = lvl
+        last_turn = -1
+        out.append(f"\n==================== 第 {lvl}/20 关 ====================")
+        paste = labels.get("paste_str", "")
+        if paste:
+            out.append(f"> **原版游戏粘贴导入码 (Paste Mode)**:\n> `{paste}`\n")
+
+    if turn != last_turn and phase in ("ROLLING", "TARGETING"):
+        last_turn = turn
+        out.append(f"--- [Turn {turn}] 魔力 {obs_raw['mana']}/{obs_raw['max_mana']} | 重掷剩余 {obs_raw['rerolls']} | AI局面估值 V={val:+.4f} ---")
+        h_names = labels.get("hero_names", [])
+        m_names = labels.get("monster_names", [])
+        for i, h in enumerate(obs_raw.get("heroes", [])):
+            h_name = clean_tag(h_names[i]) if i < len(h_names) else f"Hero#{i}"
+            status = "阵亡" if h["dead"] else f"HP={h['hp']}/{h['max_hp']} 盾={h['shields']} 预计受击={h['incoming']}"
+            lock_tag = " [已锁]" if h.get("locked") else ""
+            out.append(f"  英雄 {i}: {h_name:<12} | {status:<28}{lock_tag}")
+        for i, m in enumerate(obs_raw.get("monsters", [])):
+            m_name = clean_tag(m_names[i]) if i < len(m_names) else f"Monster#{i}"
+            tgt = m["tgt_hero"]
+            tgt_str = clean_tag(h_names[tgt]) if 0 <= tgt < len(h_names) else "无/全体"
+            status = "已死亡/逃跑" if m["dead"] else f"HP={m['hp']}/{m['max_hp']} 盾={m['shields']}"
+            out.append(f"  怪物 {i}: {m_name:<12} | {status:<20} | 目标[{tgt_str}]")
+
+    out.append(f"  [Step {step_idx:3d} {phase}] {action_text}  (V={val:+.4f}, P_win={pwin*100:.1f}%)")
+    return out, last_level, last_turn
 
 
 def run_replay(args: argparse.Namespace) -> None:

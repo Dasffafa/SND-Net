@@ -14,7 +14,7 @@ import torch.nn.functional as F
 from torch.distributions import Bernoulli, Categorical
 
 from snd_net.env import SNDGymEnv
-from snd_net.eval_replay import generate_replay_from_model, replay_recorded_episode
+from snd_net.eval_replay import format_trace_step, generate_replay_from_model, save_recorded_trace
 from snd_net.model import ModelConfig, SNDEntityTransformer
 from snd_net.tokenizer import EncodedObs, PHASE_TO_ID, collate_obs, encode_obs
 
@@ -134,10 +134,13 @@ def run_training(args: argparse.Namespace) -> None:
     ep_ids = [i * 100000 for i in range(n_envs)]
     battle_ids = [i * 1000000 for i in range(n_envs)]
     ep_returns = [0.0 for _ in range(n_envs)]
-    ep_actions: list[list[tuple]] = [[] for _ in range(n_envs)]
-    best_ep_seed = ep_seeds[0]
+    ep_trace_lines: list[list[str]] = [[] for _ in range(n_envs)]
+    ep_trace_lvl: list[int] = [-1 for _ in range(n_envs)]
+    ep_trace_turn: list[int] = [-1 for _ in range(n_envs)]
+    ep_trace_step: list[int] = [0 for _ in range(n_envs)]
+    ep_cached_labels: list[dict] = [{} for _ in range(n_envs)]
     best_ep_id = -1
-    best_ep_actions: list[tuple] = []
+    best_ep_trace: list[str] = []
     ep_wins = 0
     ep_losses = 0
     max_level_seen = 1
@@ -160,12 +163,16 @@ def run_training(args: argparse.Namespace) -> None:
             with torch.no_grad():
                 out = model(batch)
                 vals = out["value"].cpu().numpy()
+                pwins = torch.sigmoid(out["pwin_logit"]).cpu().numpy()
 
                 for e_i in range(n_envs):
                     enc = encs[e_i]
                     is_roll = (enc.phase_id == ROLLING_ID)
                     val = float(vals[e_i])
+                    pwin = float(pwins[e_i])
                     lvl = int(obs_raw_list[e_i].get("level", 1))
+                    if lvl != ep_trace_lvl[e_i]:
+                        ep_cached_labels[e_i] = envs[e_i].get_trace_labels()
 
                     if is_roll:
                         stop_dist = Bernoulli(logits=out["stop_logit"][e_i])
@@ -181,8 +188,8 @@ def run_training(args: argparse.Namespace) -> None:
                             ls_t = torch.from_numpy(lock_sample).float().to(device)
                             lp += float((lock_dist.log_prob(ls_t) * alive_t).sum().item())
 
+                        act_text = "停止重掷" if stop_act else f"重掷 lock={lock_sample.tolist()}"
                         next_raw, reward, done, info = envs[e_i].step_rolling(lock_sample.tolist(), stop_act)
-                        ep_actions[e_i].append(("ROLL", lock_sample.tolist(), stop_act))
                         act_idx = 0
                     else:
                         dist = Categorical(logits=out["act_logits"][e_i])
@@ -190,8 +197,8 @@ def run_training(args: argparse.Namespace) -> None:
                         lp = float(dist.log_prob(torch.tensor(act_idx, device=device)).item())
                         stop_act = 0
                         lock_sample = np.zeros(len(enc.hero_alive_mask), dtype=np.int64)
+                        act_text = f"动作 #{act_idx}"
                         next_raw, reward, done, info = envs[e_i].step_action(act_idx)
-                        ep_actions[e_i].append(("ACT", act_idx))
 
                         # 方案2：进入新战斗且存在多个候选配装时，由价值头直接选最优配装
                         if not done and info.get("num_loadouts", 0) > 1:
@@ -201,17 +208,26 @@ def run_training(args: argparse.Namespace) -> None:
                                 cand_vals = model(cand_batch)["value"]
                                 best_loadout = int(cand_vals.argmax().item())
                                 next_raw = envs[e_i].select_loadout(best_loadout)
-                                ep_actions[e_i].append(("LOADOUT", best_loadout))
+                                act_text += f" | 方案2选用配装#{best_loadout}"
+
+                    ep_trace_step[e_i] += 1
+                    step_lines, ep_trace_lvl[e_i], ep_trace_turn[e_i] = format_trace_step(
+                        obs_raw_list[e_i], ep_cached_labels[e_i], ep_trace_step[e_i],
+                        val, pwin, act_text, ep_trace_lvl[e_i], ep_trace_turn[e_i],
+                    )
+                    ep_trace_lines[e_i].extend(step_lines)
 
                     ep_returns[e_i] += reward
                     fin_lvl = int(info.get("level", lvl))
+                    if done:
+                        end_tag = "胜利通关!" if info.get("victory") else f"止步第 {fin_lvl} 关"
+                        ep_trace_lines[e_i].append(f"\n==================== 对局结束: {end_tag} | 总步数={ep_trace_step[e_i]} | 累计奖励={ep_returns[e_i]:+.4f} ====================")
                     if fin_lvl > max_level_seen:
                         max_level_seen = fin_lvl
-                        best_ep_seed = ep_seeds[e_i]
                         best_ep_id = ep_ids[e_i]
-                        best_ep_actions = list(ep_actions[e_i])
+                        best_ep_trace = list(ep_trace_lines[e_i])
                     elif ep_ids[e_i] == best_ep_id:
-                        best_ep_actions = list(ep_actions[e_i])
+                        best_ep_trace = list(ep_trace_lines[e_i])
 
                     rec = StepRecord(
                         obs=enc,
@@ -260,7 +276,10 @@ def run_training(args: argparse.Namespace) -> None:
                             prev_r.target_levels_left = max(0.0, float(fin_lvl - prev_r.level)) / 20.0
 
                         ep_ids[e_i] += 1
-                        ep_actions[e_i].clear()
+                        ep_trace_lines[e_i].clear()
+                        ep_trace_lvl[e_i] = -1
+                        ep_trace_turn[e_i] = -1
+                        ep_trace_step[e_i] = 0
                         ep_seeds[e_i] = args.seed + ep_ids[e_i] * 131 + e_i
                         obs_raw_list[e_i] = envs[e_i].reset(seed=ep_seeds[e_i])
                     else:
@@ -367,17 +386,13 @@ def run_training(args: argparse.Namespace) -> None:
         if is_ckpt:
             ckpt_path = Path(args.save_dir) / f"snd_net_u{update}.pt"
             torch.save({"model": model.state_dict(), "optimizer": optimizer.state_dict(), "update": update}, ckpt_path)
-        if broke_record and best_ep_actions:
+        if broke_record and best_ep_trace:
             tag = f"best_lvl{max_level_seen}_u{update}"
             replay_path = Path(args.replay_dir) / f"{tag}.md"
-            replay_recorded_episode(
-                model=model,
-                device=device,
-                difficulty=args.difficulty,
-                seed=best_ep_seed,
-                recorded_actions=best_ep_actions,
+            save_recorded_trace(
+                trace_lines=best_ep_trace,
                 out_path=replay_path,
-                header_title=f"SND-Net 破纪录精确复盘 ({tag}, seed={best_ep_seed}, max_lvl={max_level_seen})",
+                header_title=f"SND-Net 破纪录精确复盘 ({tag}, max_lvl={max_level_seen})",
             )
             print(f"  -> [Record Replay saved] {replay_path}")
         if is_ckpt:

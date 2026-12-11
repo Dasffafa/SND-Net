@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -156,6 +157,8 @@ def run_training(args: argparse.Namespace) -> None:
     ROLLING_ID = PHASE_TO_ID["ROLLING"]
 
     steps_per_env = max(1, args.rollout_steps // n_envs)
+    # 每个 Java 环境一个线程：阻塞式 IPC 等待期间释放 GIL，可真正并行推进游戏逻辑
+    executor = ThreadPoolExecutor(max_workers=n_envs)
 
     for update in range(start_update, args.updates + 1):
         prev_max_lvl = max_level_seen
@@ -164,156 +167,224 @@ def run_training(args: argparse.Namespace) -> None:
         completed_ep_rets: list[float] = []
         model.eval()
 
-        # 阶段一：多个 Java 环境并发采样，GPU 批量前向推理
+        # 阶段一：GPU 批量前向推理，随后各 Java 环境通过线程池并行推进
         for _ in range(steps_per_env):
             encs = [encode_obs(o) for o in obs_raw_list]
             batch = collate_obs(encs, device)
 
+            phases = [obs_raw_list[e_i]["phase"] for e_i in range(n_envs)]
+            levels = [int(obs_raw_list[e_i].get("level", 1)) for e_i in range(n_envs)]
+
+            # 需要时并行拉取人类可读标签，与 GPU 前向重叠执行
+            label_futs = {}
+            for e_i in range(n_envs):
+                pc = phases[e_i]
+                if pc in ("PARTY_SELECT", "LEVEL_END_HERO", "LEVEL_END_ITEM") or (
+                    pc in ("ROLLING", "TARGETING") and ep_trace_phase[e_i] not in ("ROLLING", "TARGETING")
+                ):
+                    label_futs[e_i] = executor.submit(envs[e_i].get_trace_labels)
+
+            # 1) 主线程完成 GPU 批量推理与动作采样，生成每个环境的一步决策
+            decisions = []
             with torch.no_grad():
                 out = model(batch)
                 vals = out["value"].cpu().numpy()
                 pwins = torch.sigmoid(out["pwin_logit"]).cpu().numpy()
 
-                for e_i in range(n_envs):
-                    enc = encs[e_i]
-                    is_roll = (enc.phase_id == ROLLING_ID)
-                    val = float(vals[e_i])
-                    pwin = float(pwins[e_i])
-                    lvl = int(obs_raw_list[e_i].get("level", 1))
-                    phase_cur = obs_raw_list[e_i]["phase"]
-                    if phase_cur in ("PARTY_SELECT", "LEVEL_END_HERO", "LEVEL_END_ITEM") or (
-                        phase_cur in ("ROLLING", "TARGETING") and ep_trace_phase[e_i] not in ("ROLLING", "TARGETING")
-                    ):
-                        ep_cached_labels[e_i] = envs[e_i].get_trace_labels()
+            for e_i, fut in label_futs.items():
+                ep_cached_labels[e_i] = fut.result()
 
-                    if is_roll:
-                        stop_dist = Bernoulli(logits=out["stop_logit"][e_i])
-                        stop_act = int(stop_dist.sample().item())
-                        lock_dist = Bernoulli(logits=out["lock_logits"][e_i])
-                        lock_sample = lock_dist.sample().cpu().numpy().astype(np.int64)
-                        alive = enc.hero_alive_mask
-                        lock_sample = lock_sample[: len(alive)] * alive.astype(np.int64)
+            for e_i in range(n_envs):
+                enc = encs[e_i]
+                is_roll = (enc.phase_id == ROLLING_ID)
+                val = float(vals[e_i])
+                pwin = float(pwins[e_i])
+                lvl = levels[e_i]
+                phase_cur = phases[e_i]
 
-                        lp = float(stop_dist.log_prob(torch.tensor(float(stop_act), device=device)).item())
-                        if stop_act == 0:
-                            alive_t = torch.from_numpy(alive).to(device)
-                            ls_t = torch.from_numpy(lock_sample).float().to(device)
-                            lp += float((lock_dist.log_prob(ls_t) * alive_t).sum().item())
+                if is_roll:
+                    stop_dist = Bernoulli(logits=out["stop_logit"][e_i])
+                    stop_act = int(stop_dist.sample().item())
+                    lock_dist = Bernoulli(logits=out["lock_logits"][e_i])
+                    lock_sample = lock_dist.sample().cpu().numpy().astype(np.int64)
+                    alive = enc.hero_alive_mask
+                    lock_sample = lock_sample[: len(alive)] * alive.astype(np.int64)
 
-                        h_names = ep_cached_labels[e_i].get("hero_names", [])
-                        heroes_cur = obs_raw_list[e_i].get("heroes", [])
-                        if stop_act:
-                            locked_names = [clean_tag(h_names[hi]) for hi, hh in enumerate(heroes_cur) if hh.get("locked") and hi < len(h_names)]
-                            act_text = f"停止重掷 ({'已锁: ' + ', '.join(locked_names) if locked_names else '当前无锁骰'})"
-                        else:
-                            parts = []
-                            for hi in range(len(lock_sample)):
-                                if not alive[hi]:
-                                    continue
-                                hn = clean_tag(h_names[hi]) if hi < len(h_names) else f"Hero#{hi}"
-                                up_i = int(heroes_cur[hi].get("up_idx", 0))
-                                sides = heroes_cur[hi].get("sides", [])
-                                sd = format_eff_short(sides[up_i], eff_names) if 0 <= up_i < len(sides) else "?"
-                                parts.append(f"{hn}:{'锁' if lock_sample[hi] else '重掷'}({sd})")
-                            act_text = f"重掷 [{', '.join(parts)}]"
-                        next_raw, reward, done, info = envs[e_i].step_rolling(lock_sample.tolist(), stop_act)
-                        act_idx = 0
+                    lp = float(stop_dist.log_prob(torch.tensor(float(stop_act), device=device)).item())
+                    if stop_act == 0:
+                        alive_t = torch.from_numpy(alive).to(device)
+                        ls_t = torch.from_numpy(lock_sample).float().to(device)
+                        lp += float((lock_dist.log_prob(ls_t) * alive_t).sum().item())
+                    act_idx = 0
+                else:
+                    dist = Categorical(logits=out["act_logits"][e_i])
+                    act_idx = int(dist.sample().item())
+                    lp = float(dist.log_prob(torch.tensor(act_idx, device=device)).item())
+                    stop_act = 0
+                    lock_sample = np.zeros(len(enc.hero_alive_mask), dtype=np.int64)
+
+                decisions.append((enc, is_roll, val, pwin, lvl, phase_cur, act_idx, stop_act, lock_sample, lp))
+
+            # 2) 各环境阻塞式 IPC 并行执行（读管道时释放 GIL）
+            futures = []
+            for e_i, d in enumerate(decisions):
+                is_roll = d[1]
+                act_idx = d[6]
+                stop_act = d[7]
+                lock_sample = d[8]
+                if is_roll:
+                    futures.append(executor.submit(envs[e_i].step_rolling, lock_sample.tolist(), stop_act))
+                else:
+                    futures.append(executor.submit(envs[e_i].step_action, act_idx))
+            step_results = [f.result() for f in futures]
+
+            # 3) 若有环境进入多配装战斗，集中批量做价值头 reranking，再并行应用
+            loadout_envs = [
+                e_i for e_i, (_, _, done, info) in enumerate(step_results)
+                if not done and info.get("num_loadouts", 0) > 1
+            ]
+            selected_loadouts: dict[int, dict] = {}
+            selected_loadout_idx: dict[int, int] = {}
+            loadout_summaries: dict[int, str] = {}
+            if loadout_envs:
+                cand_futs = {e_i: executor.submit(envs[e_i].get_loadout_obs) for e_i in loadout_envs}
+                per_env_cands = {e_i: cand_futs[e_i].result() for e_i in loadout_envs}
+
+                flat_obs = []
+                groups: dict[int, list[int]] = {}
+                for e_i in loadout_envs:
+                    cands = per_env_cands[e_i]
+                    if len(cands) > 1:
+                        groups[e_i] = list(range(len(cands)))
+                        flat_obs.extend(cands)
+
+                if flat_obs:
+                    with torch.no_grad():
+                        cand_vals = model(
+                            collate_obs([encode_obs(o) for o in flat_obs], device)
+                        )["value"].cpu().numpy()
+                    offset = 0
+                    best_idx: dict[int, int] = {}
+                    for e_i, cand_ids in groups.items():
+                        seg = cand_vals[offset : offset + len(cand_ids)]
+                        offset += len(cand_ids)
+                        best_idx[e_i] = int(np.argmax(seg))
+                    sel_futs = {
+                        e_i: executor.submit(envs[e_i].select_loadout, best)
+                        for e_i, best in best_idx.items()
+                    }
+                    selected_loadouts = {e_i: fut.result() for e_i, fut in sel_futs.items()}
+                    selected_loadout_idx = dict(best_idx)
+                    sum_futs = {e_i: executor.submit(envs[e_i].get_loadout_summary) for e_i in best_idx}
+                    loadout_summaries = {e_i: fut.result() for e_i, fut in sum_futs.items()}
+
+            # 4) 主线程统一回填 trace/记录/计数与辅助监督目标
+            for e_i, d in enumerate(decisions):
+                enc, is_roll, val, pwin, lvl, phase_cur, act_idx, stop_act, lock_sample, lp = d
+                next_raw, reward, done, info = step_results[e_i]
+                if e_i in selected_loadouts:
+                    next_raw = selected_loadouts[e_i]
+
+                if is_roll:
+                    alive = enc.hero_alive_mask
+                    h_names = ep_cached_labels[e_i].get("hero_names", [])
+                    heroes_cur = obs_raw_list[e_i].get("heroes", [])
+                    if stop_act:
+                        locked_names = [clean_tag(h_names[hi]) for hi, hh in enumerate(heroes_cur) if hh.get("locked") and hi < len(h_names)]
+                        act_text = f"停止重掷 ({'已锁: ' + ', '.join(locked_names) if locked_names else '当前无锁骰'})"
                     else:
-                        dist = Categorical(logits=out["act_logits"][e_i])
-                        act_idx = int(dist.sample().item())
-                        lp = float(dist.log_prob(torch.tensor(act_idx, device=device)).item())
-                        stop_act = 0
-                        lock_sample = np.zeros(len(enc.hero_alive_mask), dtype=np.int64)
-                        act_text = describe_action_from_obs(obs_raw_list[e_i], ep_cached_labels[e_i], eff_names, act_idx)
-                        next_raw, reward, done, info = envs[e_i].step_action(act_idx)
+                        parts = []
+                        for hi in range(len(lock_sample)):
+                            if not alive[hi]:
+                                continue
+                            hn = clean_tag(h_names[hi]) if hi < len(h_names) else f"Hero#{hi}"
+                            up_i = int(heroes_cur[hi].get("up_idx", 0))
+                            sides = heroes_cur[hi].get("sides", [])
+                            sd = format_eff_short(sides[up_i], eff_names) if 0 <= up_i < len(sides) else "?"
+                            parts.append(f"{hn}:{'锁' if lock_sample[hi] else '重掷'}({sd})")
+                        act_text = f"重掷 [{', '.join(parts)}]"
+                else:
+                    act_text = describe_action_from_obs(obs_raw_list[e_i], ep_cached_labels[e_i], eff_names, act_idx)
+                    if e_i in selected_loadout_idx:
+                        summary = loadout_summaries.get(e_i, "")
+                        act_text += f" | 方案2选用配装#{selected_loadout_idx[e_i]}" + (f" ({summary})" if summary else "")
 
-                        # 方案2：进入新战斗且存在多个候选配装时，由价值头直接选最优配装
-                        if not done and info.get("num_loadouts", 0) > 1:
-                            cand_obs = envs[e_i].get_loadout_obs()
-                            if len(cand_obs) > 1:
-                                cand_batch = collate_obs([encode_obs(o) for o in cand_obs], device)
-                                cand_vals = model(cand_batch)["value"]
-                                best_loadout = int(cand_vals.argmax().item())
-                                next_raw = envs[e_i].select_loadout(best_loadout)
-                                summary = envs[e_i].get_loadout_summary()
-                                act_text += f" | 方案2选用配装#{best_loadout}" + (f" ({summary})" if summary else "")
+                ep_trace_step[e_i] += 1
+                step_lines, ep_trace_lvl[e_i], ep_trace_turn[e_i] = format_trace_step(
+                    obs_raw_list[e_i], ep_cached_labels[e_i], eff_names, ep_trace_step[e_i],
+                    val, pwin, act_text, ep_trace_lvl[e_i], ep_trace_turn[e_i], ep_trace_phase[e_i],
+                )
+                ep_trace_phase[e_i] = phase_cur
+                ep_trace_lines[e_i].extend(step_lines)
 
-                    ep_trace_step[e_i] += 1
-                    step_lines, ep_trace_lvl[e_i], ep_trace_turn[e_i] = format_trace_step(
-                        obs_raw_list[e_i], ep_cached_labels[e_i], eff_names, ep_trace_step[e_i],
-                        val, pwin, act_text, ep_trace_lvl[e_i], ep_trace_turn[e_i], ep_trace_phase[e_i],
-                    )
-                    ep_trace_phase[e_i] = phase_cur
-                    ep_trace_lines[e_i].extend(step_lines)
+                ep_returns[e_i] += reward
+                fin_lvl = int(info.get("level", lvl))
+                if done:
+                    end_tag = "胜利通关!" if info.get("victory") else f"止步第 {fin_lvl} 关"
+                    ep_trace_lines[e_i].append(f"\n==================== 对局结束: {end_tag} | 总步数={ep_trace_step[e_i]} | 累计奖励={ep_returns[e_i]:+.4f} ====================")
+                if fin_lvl > max_level_seen:
+                    max_level_seen = fin_lvl
+                    best_ep_id = ep_ids[e_i]
+                    best_ep_trace = list(ep_trace_lines[e_i])
+                elif ep_ids[e_i] == best_ep_id:
+                    best_ep_trace = list(ep_trace_lines[e_i])
 
-                    ep_returns[e_i] += reward
-                    fin_lvl = int(info.get("level", lvl))
-                    if done:
-                        end_tag = "胜利通关!" if info.get("victory") else f"止步第 {fin_lvl} 关"
-                        ep_trace_lines[e_i].append(f"\n==================== 对局结束: {end_tag} | 总步数={ep_trace_step[e_i]} | 累计奖励={ep_returns[e_i]:+.4f} ====================")
-                    if fin_lvl > max_level_seen:
-                        max_level_seen = fin_lvl
-                        best_ep_id = ep_ids[e_i]
-                        best_ep_trace = list(ep_trace_lines[e_i])
-                    elif ep_ids[e_i] == best_ep_id:
-                        best_ep_trace = list(ep_trace_lines[e_i])
+                rec = StepRecord(
+                    obs=enc,
+                    is_rolling=is_roll,
+                    action_idx=act_idx,
+                    roll_stop=stop_act,
+                    roll_lock=lock_sample,
+                    log_prob=lp,
+                    value=val,
+                    reward=reward,
+                    done=done,
+                    env_idx=e_i,
+                    episode_id=ep_ids[e_i],
+                    battle_id=battle_ids[e_i],
+                    level=lvl,
+                )
+                per_env_records[e_i].append(rec)
 
-                    rec = StepRecord(
-                        obs=enc,
-                        is_rolling=is_roll,
-                        action_idx=act_idx,
-                        roll_stop=stop_act,
-                        roll_lock=lock_sample,
-                        log_prob=lp,
-                        value=val,
-                        reward=reward,
-                        done=done,
-                        env_idx=e_i,
-                        episode_id=ep_ids[e_i],
-                        battle_id=battle_ids[e_i],
-                        level=lvl,
-                    )
-                    per_env_records[e_i].append(rec)
+                # 若战斗刚刚结束，把真实非永死阵亡率回填到本场战斗所有步
+                if info.get("battle_ended"):
+                    npd = float(info.get("non_perma_death_rate", 0.0))
+                    b_id = battle_ids[e_i]
+                    for prev_r in reversed(per_env_records[e_i]):
+                        if prev_r.battle_id != b_id:
+                            break
+                        prev_r.has_battle_target = True
+                        prev_r.target_npd = npd
+                    battle_ids[e_i] += 1
 
-                    # 若战斗刚刚结束，把真实非永死阵亡率回填到本场战斗所有步
-                    if info.get("battle_ended"):
-                        npd = float(info.get("non_perma_death_rate", 0.0))
-                        b_id = battle_ids[e_i]
-                        for prev_r in reversed(per_env_records[e_i]):
-                            if prev_r.battle_id != b_id:
-                                break
-                            prev_r.has_battle_target = True
-                            prev_r.target_npd = npd
-                        battle_ids[e_i] += 1
-
-                    # 若整局结束，把真实胜负和剩余关卡数回填到本局所有步
-                    if done:
-                        won = bool(info.get("victory", False))
-                        if won:
-                            ep_wins += 1
-                        else:
-                            ep_losses += 1
-                        completed_ep_rets.append(ep_returns[e_i])
-                        ep_returns[e_i] = 0.0
-
-                        cur_ep = ep_ids[e_i]
-                        for prev_r in reversed(per_env_records[e_i]):
-                            if prev_r.episode_id != cur_ep:
-                                break
-                            prev_r.has_ep_target = True
-                            prev_r.target_win = 1.0 if won else 0.0
-                            prev_r.target_levels_left = max(0.0, float(fin_lvl - prev_r.level)) / 20.0
-
-                        ep_ids[e_i] += 1
-                        ep_trace_lines[e_i].clear()
-                        ep_trace_lvl[e_i] = -1
-                        ep_trace_turn[e_i] = -1
-                        ep_trace_phase[e_i] = ""
-                        ep_trace_step[e_i] = 0
-                        ep_seeds[e_i] = args.seed + ep_ids[e_i] * 131 + e_i
-                        obs_raw_list[e_i] = envs[e_i].reset(seed=ep_seeds[e_i])
+                # 若整局结束，把真实胜负和剩余关卡数回填到本局所有步
+                if done:
+                    won = bool(info.get("victory", False))
+                    if won:
+                        ep_wins += 1
                     else:
-                        obs_raw_list[e_i] = next_raw
+                        ep_losses += 1
+                    completed_ep_rets.append(ep_returns[e_i])
+                    ep_returns[e_i] = 0.0
+
+                    cur_ep = ep_ids[e_i]
+                    for prev_r in reversed(per_env_records[e_i]):
+                        if prev_r.episode_id != cur_ep:
+                            break
+                        prev_r.has_ep_target = True
+                        prev_r.target_win = 1.0 if won else 0.0
+                        prev_r.target_levels_left = max(0.0, float(fin_lvl - prev_r.level)) / 20.0
+
+                    ep_ids[e_i] += 1
+                    ep_trace_lines[e_i].clear()
+                    ep_trace_lvl[e_i] = -1
+                    ep_trace_turn[e_i] = -1
+                    ep_trace_phase[e_i] = ""
+                    ep_trace_step[e_i] = 0
+                    ep_seeds[e_i] = args.seed + ep_ids[e_i] * 131 + e_i
+                    obs_raw_list[e_i] = envs[e_i].reset(seed=ep_seeds[e_i])
+                else:
+                    obs_raw_list[e_i] = next_raw
 
         # 按每条环境轨迹分别计算 GAE，再拼成总样本池
         with torch.no_grad():
@@ -439,6 +510,7 @@ def run_training(args: argparse.Namespace) -> None:
             )
             print(f"  -> [Ckpt Replay saved] {replay_path}")
 
+    executor.shutdown(wait=True)
     for env in envs:
         env.close()
 

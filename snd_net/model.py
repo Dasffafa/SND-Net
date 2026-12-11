@@ -1,0 +1,276 @@
+"""Entity Transformer policy-value network for SND-Net."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from snd_net.tokenizer import (
+    NUM_ABILITY_SCALARS,
+    NUM_GLOBAL_SCALARS,
+    NUM_HERO_SCALARS,
+    NUM_MONSTER_SCALARS,
+    NUM_OPTION_SCALARS,
+)
+
+
+# 模型规模预设：cpu_test 用于本地轻量验证，rtx4060 对齐 spirenet 用于显卡训练
+@dataclass
+class ModelConfig:
+    d_model: int = 128
+    n_layers: int = 3
+    n_heads: int = 4
+    d_ff: int = 512
+    num_eff_types: int = 32
+    num_keywords: int = 256
+    num_hero_cols: int = 32
+    num_ent_sizes: int = 8
+    num_traits: int = 512
+    num_modifiers: int = 512
+
+    @classmethod
+    def cpu_test(cls, meta: dict[str, int] | None = None) -> "ModelConfig":
+        cfg = cls(d_model=128, n_layers=3, n_heads=4, d_ff=512)
+        if meta:
+            cfg.num_eff_types = max(32, meta["num_eff_types"] + 2)
+            cfg.num_keywords = max(256, meta["num_keywords"] + 2)
+            cfg.num_hero_cols = max(32, meta["num_hero_cols"] + 2)
+            cfg.num_ent_sizes = max(8, meta["num_ent_sizes"] + 2)
+        return cfg
+
+    @classmethod
+    def rtx4060(cls, meta: dict[str, int] | None = None) -> "ModelConfig":
+        cfg = cls(d_model=192, n_layers=4, n_heads=6, d_ff=768)
+        if meta:
+            cfg.num_eff_types = max(32, meta["num_eff_types"] + 2)
+            cfg.num_keywords = max(256, meta["num_keywords"] + 2)
+            cfg.num_hero_cols = max(32, meta["num_hero_cols"] + 2)
+            cfg.num_ent_sizes = max(8, meta["num_ent_sizes"] + 2)
+        return cfg
+
+
+# 共享效果编码器：将任意骰面/意图/法术拆解为 (类型 + 关键词池化 + 缩放数值)
+class EffEncoder(nn.Module):
+    """Encodes an Eff (EffType + symlog(value) + pooled Keywords) into d_model."""
+
+    def __init__(self, cfg: ModelConfig) -> None:
+        super().__init__()
+        self.eff_emb = nn.Embedding(cfg.num_eff_types, cfg.d_model // 2, padding_idx=0)
+        self.kw_emb = nn.Embedding(cfg.num_keywords, cfg.d_model // 2, padding_idx=0)
+        self.proj = nn.Linear(cfg.d_model + 1, cfg.d_model)
+
+    def forward(self, eff_t: torch.Tensor, eff_v: torch.Tensor, kw: torch.Tensor, kw_mask: torch.Tensor) -> torch.Tensor:
+        te = self.eff_emb(eff_t)
+        ke = self.kw_emb(kw)
+        denom = kw_mask.sum(dim=-1, keepdim=True).clamp(min=1).to(ke.dtype)
+        ke_pool = (ke * kw_mask.unsqueeze(-1)).sum(dim=-2) / denom
+        x = torch.cat([te, ke_pool, eff_v.unsqueeze(-1)], dim=-1)
+        return F.gelu(self.proj(x))
+
+
+# Pre-Norm FiLM 条件 Transformer 层：无位置编码，用全局状态调制各实体交互
+class TransformerBlock(nn.Module):
+    """Pre-norm FiLM-conditioned Transformer block (no positional encoding)."""
+
+    def __init__(self, d_model: int, n_heads: int, d_ff: int) -> None:
+        super().__init__()
+        self.norm1 = nn.LayerNorm(d_model)
+        self.attn = nn.MultiheadAttention(d_model, n_heads, batch_first=True)
+        self.norm2 = nn.LayerNorm(d_model)
+        self.ff = nn.Sequential(
+            nn.Linear(d_model, d_ff),
+            nn.GELU(),
+            nn.Linear(d_ff, d_model),
+        )
+        self.film = nn.Linear(d_model, d_model * 2)
+
+    def forward(self, x: torch.Tensor, pad_mask: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
+        # pad_mask: True where token is PADDING (ignored by MHA)
+        h = self.norm1(x)
+        attn_out, _ = self.attn(h, h, h, key_padding_mask=pad_mask, need_weights=False)
+        x = x + attn_out
+
+        gamma, beta = self.film(cond).chunk(2, dim=-1)
+        h2 = self.norm2(x) * (1.0 + gamma.unsqueeze(1)) + beta.unsqueeze(1)
+        x = x + self.ff(h2)
+        return x
+
+
+# 主体网络：实体编码 -> 多层 Transformer 交互 -> 掷骰头 / 指针动作头 / 价值与辅助头
+class SNDEntityTransformer(nn.Module):
+    """Entity Transformer with Rolling multi-binary head, Pointer action head, and Value + Aux heads."""
+
+    def __init__(self, cfg: ModelConfig) -> None:
+        super().__init__()
+        self.cfg = cfg
+        d = cfg.d_model
+
+        self.tok_type_emb = nn.Embedding(6, d, padding_idx=0)
+        self.eff_enc = EffEncoder(cfg)
+        self.col_emb = nn.Embedding(cfg.num_hero_cols, d // 4, padding_idx=0)
+        self.size_emb = nn.Embedding(cfg.num_ent_sizes, d // 4, padding_idx=0)
+        self.trait_emb = nn.Embedding(cfg.num_traits + 1, d // 2, padding_idx=0)
+        self.mod_emb = nn.Embedding(cfg.num_modifiers + 1, d, padding_idx=0)
+
+        # Global encoder (+ zero-init residual modifier pooler for Stage 2 Unfair transfer)
+        self.global_proj = nn.Linear(NUM_GLOBAL_SCALARS, d)
+        self.mod_residual = nn.Linear(d, d)
+        nn.init.zeros_(self.mod_residual.weight)
+        nn.init.zeros_(self.mod_residual.bias)
+
+        # Hero encoder
+        self.side_pos_emb = nn.Embedding(6, d // 4)
+        self.up_flag_emb = nn.Embedding(2, d // 4)
+        self.side_proj = nn.Linear(d + d // 2, d)
+        self.hero_proj = nn.Linear(NUM_HERO_SCALARS + d // 4 + d // 4 + d + d // 2, d)
+
+        # Monster encoder
+        self.mon_proj = nn.Linear(NUM_MONSTER_SCALARS + d // 4 + d + d // 2, d)
+        self.mon_tgt_proj = nn.Linear(d, d)
+
+        # Ability & Option encoders
+        self.ab_proj = nn.Linear(NUM_ABILITY_SCALARS + d, d)
+        self.opt_proj = nn.Linear(NUM_OPTION_SCALARS + d // 4, d)
+
+        # Transformer trunk
+        self.blocks = nn.ModuleList(
+            [TransformerBlock(d, cfg.n_heads, cfg.d_ff) for _ in range(cfg.n_layers)]
+        )
+        self.final_norm = nn.LayerNorm(d)
+
+        # Rolling head (stop bit + per-hero lock logits)
+        self.roll_stop_head = nn.Linear(d, 1)
+        self.roll_lock_head = nn.Linear(d, 1)
+
+        # Action pointer head
+        self.act_kind_emb = nn.Embedding(8, d // 2)
+        self.act_scorer = nn.Sequential(
+            nn.Linear(d * 2 + d // 2, d),
+            nn.GELU(),
+            nn.Linear(d, 1),
+        )
+        # Learnable weight on static item die-face delta prior (NN can freely scale/flip it)
+        self.item_prior_alpha = nn.Parameter(torch.tensor(1.0))
+
+        # Value & auxiliary heads (from GLOBAL token)
+        self.value_head = nn.Sequential(nn.Linear(d, d), nn.GELU(), nn.Linear(d, 1))
+        self.pwin_head = nn.Linear(d, 1)
+        self.levels_left_head = nn.Linear(d, 1)
+        self.non_perma_death_head = nn.Linear(d, 1)
+
+    def _pool_traits(self, traits: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        emb = self.trait_emb(traits)
+        denom = mask.sum(dim=-1, keepdim=True).clamp(min=1).to(emb.dtype)
+        return (emb * mask.unsqueeze(-1)).sum(dim=-2) / denom
+
+    def encode_tokens(self, batch: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
+        B, T = batch["tok_type"].shape
+        d = self.cfg.d_model
+        device = batch["tok_type"].device
+
+        # 1. 全局 Token 编码（含为二阶段不公模式预留的零初始化词缀残差）
+        g = F.gelu(self.global_proj(batch["global_vec"]))
+        mod_e = self.mod_emb(batch["mod_ids"])
+        mod_m = batch["mod_mask"].unsqueeze(-1)
+        mod_denom = mod_m.sum(dim=1).clamp(min=1).to(mod_e.dtype)
+        mod_pool = (mod_e * mod_m).sum(dim=1) / mod_denom
+        g = g + self.mod_residual(mod_pool)
+
+        # 2. 英雄 Token 编码（基础属性 + 6 个骰面均值池化 + 朝上面标记 + 特质池化）
+        side_enc = self.eff_enc(
+            batch["hero_sides_t"],
+            batch["hero_sides_v"],
+            batch["hero_sides_kw"],
+            batch["hero_sides_kw_mask"],
+        )  # [B, T, 6, d]
+        side_idx = torch.arange(6, device=device).view(1, 1, 6).expand(B, T, 6)
+        is_up = (side_idx == batch["hero_up_idx"].unsqueeze(-1)).long()
+        side_feat = torch.cat([side_enc, self.side_pos_emb(side_idx), self.up_flag_emb(is_up)], dim=-1)
+        hero_sides_pool = F.gelu(self.side_proj(side_feat)).mean(dim=2)  # [B, T, d]
+        hero_traits_pool = self._pool_traits(batch["hero_traits"], batch["hero_trait_mask"])
+        hero_in = torch.cat(
+            [
+                batch["hero_scalars"],
+                self.col_emb(batch["hero_col"]),
+                self.size_emb(batch["hero_size"]),
+                hero_sides_pool,
+                hero_traits_pool,
+            ],
+            dim=-1,
+        )
+        h_tok = F.gelu(self.hero_proj(hero_in))
+
+        # 3. 怪物 Token 编码（基础属性 + 当前意图 + 特质 + 攻击目标英雄指针）
+        mon_up = self.eff_enc(
+            batch["mon_up_t"], batch["mon_up_v"], batch["mon_up_kw"], batch["mon_up_kw_mask"]
+        )
+        mon_traits_pool = self._pool_traits(batch["mon_traits"], batch["mon_trait_mask"])
+        mon_in = torch.cat(
+            [batch["mon_scalars"], self.size_emb(batch["mon_size"]), mon_up, mon_traits_pool],
+            dim=-1,
+        )
+        m_tok = F.gelu(self.mon_proj(mon_in))
+        # Add intent-target hero pointer feature
+        tgt_idx = batch["mon_tgt_tok"].unsqueeze(-1).expand(-1, -1, d)
+        tgt_h = torch.gather(h_tok, 1, tgt_idx) * (batch["mon_tgt_tok"] > 0).unsqueeze(-1)
+        m_tok = m_tok + self.mon_tgt_proj(tgt_h)
+
+        # 4. 法术与战后选项 Token 编码
+        ab_eff = self.eff_enc(batch["ab_t"], batch["ab_v"], batch["ab_kw"], batch["ab_kw_mask"])
+        a_tok = F.gelu(self.ab_proj(torch.cat([batch["ab_scalars"], ab_eff], dim=-1)))
+
+        # Option tokens
+        opt_in = torch.cat([batch["opt_scalars"], self.col_emb(batch["opt_col"])], dim=-1)
+        o_tok = F.gelu(self.opt_proj(opt_in))
+        opt_h_idx = batch["opt_hero_tok"].unsqueeze(-1).expand(-1, -1, d)
+        opt_h = torch.gather(h_tok, 1, opt_h_idx) * (batch["opt_hero_tok"] > 0).unsqueeze(-1)
+        o_tok = o_tok + opt_h
+
+        # 5. 拼装变长实体序列并送入多层 FiLM Transformer
+        tt = batch["tok_type"]
+        x = torch.zeros((B, T, d), device=device, dtype=h_tok.dtype)
+        x[:, 0] = g
+        x = torch.where((tt == 2).unsqueeze(-1), h_tok, x)
+        x = torch.where((tt == 3).unsqueeze(-1), m_tok, x)
+        x = torch.where((tt == 4).unsqueeze(-1), a_tok, x)
+        x = torch.where((tt == 5).unsqueeze(-1), o_tok, x)
+        x = x + self.tok_type_emb(tt)
+
+        pad_mask = ~batch["tok_mask"]
+        for blk in self.blocks:
+            x = blk(x, pad_mask, g)
+        x = self.final_norm(x)
+        return x, x[:, 0]
+
+    def forward(self, batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        x, g_out = self.encode_tokens(batch)
+        d = self.cfg.d_model
+
+        # 输出头 A：掷骰阶段 Multi-Binary 停骰与锁骰 logits
+        stop_logit = self.roll_stop_head(g_out).squeeze(-1)  # [B]
+        h_idx = batch["hero_tok_indices"].unsqueeze(-1).expand(-1, -1, d)
+        h_feats = torch.gather(x, 1, h_idx)  # [B, max_H, d]
+        lock_logits = self.roll_lock_head(h_feats).squeeze(-1)  # [B, max_H]
+
+        # 输出头 B：指针动作打分（含可自由学习的物品先验残差权重）与非法动作掩码
+        src_idx = batch["act_src_tok"].unsqueeze(-1).expand(-1, -1, d)
+        tgt_idx = batch["act_tgt_tok"].unsqueeze(-1).expand(-1, -1, d)
+        src_feat = torch.gather(x, 1, src_idx)
+        tgt_feat = torch.gather(x, 1, tgt_idx) * (batch["act_tgt_tok"] > 0).unsqueeze(-1)
+        kind_feat = self.act_kind_emb(batch["act_kind"])
+        act_logits = self.act_scorer(torch.cat([src_feat, tgt_feat, kind_feat], dim=-1)).squeeze(-1)
+        act_logits = act_logits + self.item_prior_alpha * batch["act_prior"]
+        act_logits = act_logits.masked_fill(~batch["act_mask"], float("-inf"))
+
+        return {
+            "stop_logit": stop_logit,
+            "lock_logits": lock_logits,
+            "act_logits": act_logits,
+            "value": self.value_head(g_out).squeeze(-1),
+            "pwin_logit": self.pwin_head(g_out).squeeze(-1),
+            "levels_left": self.levels_left_head(g_out).squeeze(-1),
+            "non_perma_death": torch.sigmoid(self.non_perma_death_head(g_out).squeeze(-1)),
+        }

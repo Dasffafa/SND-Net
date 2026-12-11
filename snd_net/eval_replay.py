@@ -1,0 +1,161 @@
+"""Human-readable AI replay & Slice & Dice native SaveState exporter."""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+
+from snd_net.env import SNDGymEnv
+from snd_net.model import ModelConfig, SNDEntityTransformer
+from snd_net.tokenizer import PHASE_TO_ID, collate_obs, encode_obs
+
+
+def clean_tag(s: str) -> str:
+    """Strip Slice & Dice inline color tags like [yellow]...[cu] for clean terminal output."""
+    import re
+    return re.sub(r"\[[^\]]+\]", "", s).strip()
+
+
+def run_replay(args: argparse.Namespace) -> None:
+    device = torch.device("cuda" if (torch.cuda.is_available() and not args.cpu) else "cpu")
+    env = SNDGymEnv(difficulty=args.difficulty)
+    cfg = ModelConfig.cpu_test(env.meta) if args.preset == "cpu_test" else ModelConfig.rtx4060(env.meta)
+    model = SNDEntityTransformer(cfg).to(device)
+
+    if args.ckpt:
+        ckpt = torch.load(args.ckpt, map_location=device, weights_only=True)
+        model.load_state_dict(ckpt["model"])
+    model.eval()
+
+    ROLLING_ID = PHASE_TO_ID["ROLLING"]
+    obs_raw = env.reset(seed=args.seed)
+    lines: list[str] = []
+
+    def log(msg: str = "") -> None:
+        print(msg)
+        lines.append(msg)
+
+    log(f"# SND-Net 人类可读对局复盘 (Seed={args.seed}, Preset={args.preset}, Ckpt={args.ckpt or '随机权重'})")
+    log("")
+
+    last_level = -1
+    last_turn = -1
+    total_reward = 0.0
+    step_idx = 0
+
+    while step_idx < args.max_steps:
+        labels = env.get_trace_labels()
+        enc = encode_obs(obs_raw)
+        batch = collate_obs([enc], device)
+
+        with torch.no_grad():
+            out = model(batch)
+            val = float(out["value"][0].item())
+            pwin = float(torch.sigmoid(out["pwin_logit"][0]).item())
+
+        lvl = int(obs_raw.get("level", 1))
+        turn = int(obs_raw.get("turn", 0))
+        phase = obs_raw["phase"]
+
+        if lvl != last_level:
+            last_level = lvl
+            last_turn = -1
+            log(f"\n==================== 第 {lvl}/20 关 ====================")
+            paste = labels.get("paste_str", "")
+            if paste:
+                log(f"> **原版游戏粘贴导入码 (Paste Mode)**:\n> `{paste}`\n")
+
+        if turn != last_turn and phase in ("ROLLING", "TARGETING"):
+            last_turn = turn
+            log(f"--- [Turn {turn}] 魔力 {obs_raw['mana']}/{obs_raw['max_mana']} | 重掷剩余 {obs_raw['rerolls']} | AI局面估值 V={val:+.4f} ---")
+            for i, h in enumerate(obs_raw["heroes"]):
+                h_name = clean_tag(labels["hero_names"][i]) if i < len(labels["hero_names"]) else f"Hero#{i}"
+                h_side = clean_tag(labels["hero_up_descs"][i]) if i < len(labels["hero_up_descs"]) else "?"
+                status = "阵亡" if h["dead"] else f"HP={h['hp']}/{h['max_hp']} 盾={h['shields']} 预计受击={h['incoming']}"
+                log(f"  英雄 {i}: {h_name:<12} | {status:<28} | 当前面: {h_side}")
+            for i, m in enumerate(obs_raw["monsters"]):
+                m_name = clean_tag(labels["monster_names"][i]) if i < len(labels["monster_names"]) else f"Monster#{i}"
+                m_int = clean_tag(labels["monster_intents"][i]) if i < len(labels["monster_intents"]) else "?"
+                tgt = m["tgt_hero"]
+                tgt_str = clean_tag(labels["hero_names"][tgt]) if 0 <= tgt < len(labels["hero_names"]) else "无/全体"
+                status = "已死亡/逃跑" if m["dead"] else f"HP={m['hp']}/{m['max_hp']} 盾={m['shields']}"
+                log(f"  怪物 {i}: {m_name:<12} | {status:<20} | 意图: {m_int} -> 目标[{tgt_str}]")
+
+        step_idx += 1
+        if enc.phase_id == ROLLING_ID:
+            stop_prob = float(torch.sigmoid(out["stop_logit"][0]).item())
+            lock_probs = torch.sigmoid(out["lock_logits"][0][: len(enc.hero_alive_mask)]).cpu().numpy()
+            if args.stochastic:
+                stop_act = int(torch.bernoulli(torch.tensor(stop_prob)).item())
+                lock_mask = [int(torch.bernoulli(torch.tensor(p)).item()) if alive else 0 for p, alive in zip(lock_probs, enc.hero_alive_mask)]
+            else:
+                stop_act = 1 if stop_prob >= 0.5 else 0
+                lock_mask = [1 if (p >= 0.5 and alive) else 0 for p, alive in zip(lock_probs, enc.hero_alive_mask)]
+
+            lock_desc = ", ".join(
+                f"{clean_tag(labels['hero_names'][i])}:{'锁' if lock_mask[i] else '重掷'}({lock_probs[i]*100:.0f}%)"
+                for i in range(len(lock_mask))
+                if enc.hero_alive_mask[i]
+            )
+            log(f"  [Step {step_idx:3d} ROLLING] P(停骰)={stop_prob*100:.1f}% -> {'停止重掷' if stop_act else f'重掷 [{lock_desc}]'}")
+            obs_raw, reward, done, info = env.step_rolling(lock_mask, stop_act)
+        else:
+            probs = F.softmax(out["act_logits"][0], dim=-1).cpu().numpy()
+            act_descs = labels.get("action_descs", [])
+            top_k = probs.argsort()[::-1][:3]
+            top_str = " | ".join(
+                f"{probs[idx]*100:4.1f}% {clean_tag(act_descs[idx]) if idx < len(act_descs) else f'Act#{idx}'}"
+                for idx in top_k
+                if probs[idx] > 1e-4
+            )
+            act_idx = int(torch.distributions.Categorical(probs=torch.from_numpy(probs)).sample().item()) if args.stochastic else int(top_k[0])
+            chosen_desc = clean_tag(act_descs[act_idx]) if act_idx < len(act_descs) else f"Act#{act_idx}"
+            log(f"  [Step {step_idx:3d} {phase}] 候选Top3: {top_str}")
+            log(f"    ==> 执行: {chosen_desc}  (V={val:+.4f}, P_win={pwin*100:.1f}%)")
+            obs_raw, reward, done, info = env.step_action(act_idx)
+
+            if not done and info.get("num_loadouts", 0) > 1:
+                cand_obs = env.get_loadout_obs()
+                if len(cand_obs) > 1:
+                    cand_batch = collate_obs([encode_obs(o) for o in cand_obs], device)
+                    with torch.no_grad():
+                        cand_vals = model(cand_batch)["value"].cpu().numpy()
+                    best_loadout = int(cand_vals.argmax())
+                    scores_str = ", ".join(f"方案{i}:{v:+.4f}" for i, v in enumerate(cand_vals))
+                    log(f"  [方案2 Value Reranking] {scores_str} ==> 选用 方案{best_loadout}")
+                    obs_raw = env.select_loadout(best_loadout)
+
+        total_reward += reward
+        if done:
+            win_str = "胜利通关!" if info.get("victory") else f"止步第 {info.get('level', last_level)} 关"
+            log(f"\n==================== 对局结束: {win_str} | 总步数={step_idx} | 累计奖励={total_reward:+.4f} ====================")
+            break
+
+    env.close()
+
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        print(f"\n[已保存复盘报告至] {out_path}")
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description="SND-Net Human-Readable Replay & SaveState Exporter")
+    p.add_argument("--ckpt", type=str, default="checkpoints/snd_net_u100.pt")
+    p.add_argument("--preset", choices=["cpu_test", "rtx4060"], default="cpu_test")
+    p.add_argument("--difficulty", type=int, default=2)
+    p.add_argument("--seed", type=int, default=1001)
+    p.add_argument("--max-steps", type=int, default=300)
+    p.add_argument("--stochastic", action="store_true")
+    p.add_argument("--cpu", action="store_true")
+    p.add_argument("--out", type=str, default="replays/replay_latest.md")
+    args = p.parse_args()
+    run_replay(args)
+
+
+if __name__ == "__main__":
+    main()

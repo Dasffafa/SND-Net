@@ -1,0 +1,885 @@
+import com.badlogic.gdx.Gdx;
+import com.badlogic.gdx.backends.headless.HeadlessApplication;
+import com.badlogic.gdx.backends.headless.HeadlessApplicationConfiguration;
+import com.badlogic.gdx.files.FileHandle;
+import com.badlogic.gdx.graphics.GL20;
+import com.badlogic.gdx.graphics.PerspectiveCamera;
+import com.badlogic.gdx.graphics.Pixmap;
+import com.badlogic.gdx.graphics.Texture;
+import com.badlogic.gdx.graphics.TextureData;
+import com.badlogic.gdx.graphics.g2d.TextureAtlas;
+import com.badlogic.gdx.physics.bullet.Bullet;
+import com.badlogic.gdx.utils.Array;
+import com.tann.dice.Main;
+import com.tann.dice.gameplay.battleTest.BattleTestUtils;
+import com.tann.dice.gameplay.content.ent.Ent;
+import com.tann.dice.gameplay.content.ent.Hero;
+import com.tann.dice.gameplay.content.ent.Monster;
+import com.tann.dice.gameplay.content.ent.die.Die;
+import com.tann.dice.gameplay.content.ent.die.EntDie;
+import com.tann.dice.gameplay.content.ent.die.side.EntSide;
+import com.tann.dice.gameplay.content.ent.group.Party;
+import com.tann.dice.gameplay.content.ent.group.PartyLayoutType;
+import com.tann.dice.gameplay.content.ent.type.HeroType;
+import com.tann.dice.gameplay.content.ent.type.MonsterType;
+import com.tann.dice.gameplay.content.ent.type.lib.HeroTypeLib;
+import com.tann.dice.gameplay.content.ent.type.lib.MonsterTypeLib;
+import com.tann.dice.gameplay.content.gen.pipe.PipeUtils;
+import com.tann.dice.gameplay.content.item.Item;
+import com.tann.dice.gameplay.content.item.ItemLib;
+import com.tann.dice.gameplay.context.DungeonContext;
+import com.tann.dice.gameplay.context.config.ContextConfig;
+import com.tann.dice.gameplay.effect.eff.Eff;
+import com.tann.dice.gameplay.effect.eff.EffType;
+import com.tann.dice.gameplay.effect.eff.keyword.KUtils;
+import com.tann.dice.gameplay.effect.targetable.DieTargetable;
+import com.tann.dice.gameplay.effect.targetable.Targetable;
+import com.tann.dice.gameplay.effect.targetable.ability.Ability;
+import com.tann.dice.gameplay.effect.targetable.ability.AbilityUtils;
+import com.tann.dice.gameplay.effect.targetable.ability.spell.Spell;
+import com.tann.dice.gameplay.effect.targetable.ability.spell.SpellUtils;
+import com.tann.dice.gameplay.fightLog.EntSideState;
+import com.tann.dice.gameplay.fightLog.EntState;
+import com.tann.dice.gameplay.fightLog.FightLog;
+import com.tann.dice.gameplay.fightLog.Snapshot;
+import com.tann.dice.gameplay.mode.Mode;
+import com.tann.dice.gameplay.modifier.Modifier;
+import com.tann.dice.gameplay.modifier.ModifierLib;
+import com.tann.dice.gameplay.phase.Phase;
+import com.tann.dice.gameplay.phase.endPhase.runEnd.RunEndPhase;
+import com.tann.dice.gameplay.phase.levelEndPhase.rewardPhase.decisionPhase.choice.ChoicePhase;
+import com.tann.dice.gameplay.phase.levelEndPhase.rewardPhase.decisionPhase.choice.choosable.Choosable;
+import com.tann.dice.gameplay.phase.levelEndPhase.rewardPhase.decisionPhase.meta.TransformPhase;
+import com.tann.dice.gameplay.progress.MasterStats;
+import com.tann.dice.gameplay.save.settings.Settings;
+import com.tann.dice.gameplay.trigger.global.heroLevelupAffect.HeroGenType;
+import com.tann.dice.platform.control.Control;
+import com.tann.dice.platform.control.desktop.ItchControl;
+import com.tann.dice.screens.dungeon.TargetingManager;
+import com.tann.dice.statics.bullet.BulletStuff;
+import com.tann.dice.util.Colours;
+import com.tann.dice.util.Draw;
+import com.tann.dice.util.tp.TP;
+import com.tann.dice.util.ui.TextWriter;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Random;
+import java.util.Set;
+import sun.misc.Unsafe;
+
+/**
+ * Pure-headless controller for Slice & Dice battles with zero animation/physics sleep.
+ */
+public class HeadlessBattleController {
+    public static class HeadlessMain extends Main {
+        public HeadlessMain(Control control) {
+            super(null, control, false);
+            this.settings = new Settings();
+            this.masterStats = new MasterStats();
+        }
+
+        @Override public void create() {}
+        @Override public void render() {}
+        @Override public void resize(int width, int height) {}
+        @Override public void pause() {}
+        @Override public void resume() {}
+        @Override public void dispose() {}
+    }
+
+    public static class LegalAction {
+        public enum Kind { USE_DIE, CAST_ABILITY, END_TURN }
+
+        public final Kind kind;
+        public final Targetable targetable;
+        public final Ent target; // null for untargeted effects or END_TURN
+
+        public LegalAction(Kind kind, Targetable targetable, Ent target) {
+            this.kind = kind;
+            this.targetable = targetable;
+            this.target = target;
+        }
+
+        @Override
+        public String toString() {
+            if (kind == Kind.END_TURN) return "END_TURN";
+            String src = targetable.getSource() != null ? targetable.getSource().getName(true) : "Spell";
+            String eff = targetable.getDerivedEffects().getType().toString()
+                    + "(" + targetable.getDerivedEffects().getValue() + ")";
+            String tgt = target != null ? target.getName(true) : "untargeted";
+            return kind + "[" + src + ": " + eff + " -> " + tgt + "]";
+        }
+    }
+
+    private static boolean initialized = false;
+    private static HeadlessApplication app;
+
+    private final Random rng;
+    private DungeonContext ctx;
+    private FightLog fl;
+    private int rerollsRemaining;
+    private final List<Hero> usedHeroesThisTurn = new ArrayList<>();
+    private final List<ChoicePhase> pendingChoices = new ArrayList<>();
+    private boolean runEnded = false;
+    private boolean runVictory = false;
+
+    public HeadlessBattleController(long seed) {
+        this.rng = new Random(seed);
+    }
+
+    public static synchronized void initOnce() throws Exception {
+        if (initialized) return;
+
+        HeadlessMain main = new HeadlessMain(new ItchControl());
+        HeadlessApplicationConfiguration cfg = new HeadlessApplicationConfiguration();
+        app = new HeadlessApplication(main, cfg);
+
+        GL20 dummyGl = (GL20) Proxy.newProxyInstance(
+                GL20.class.getClassLoader(),
+                new Class<?>[] { GL20.class },
+                (proxy, method, methodArgs) -> {
+                    Class<?> rt = method.getReturnType();
+                    if (rt == int.class) return 1;
+                    if (rt == boolean.class) return false;
+                    if (rt == float.class) return 0f;
+                    return null;
+                });
+        Gdx.gl = dummyGl;
+        Gdx.gl20 = dummyGl;
+
+        initDummyAtlases();
+        Bullet.init();
+        BulletStuff.cam = new PerspectiveCamera(67, 800, 600);
+        Colours.init();
+        Draw.setup();
+        TextWriter.setup();
+        KUtils.init();
+        HeroTypeLib.init();
+        MonsterTypeLib.init();
+        ItemLib.init();
+        ModifierLib.init();
+        AbilityUtils.init();
+        PipeUtils.init();
+        BattleTestUtils.init();
+        Mode.init();
+        Method setupJson = Main.class.getDeclaredMethod("setupJson");
+        setupJson.setAccessible(true);
+        setupJson.invoke(main);
+        main.masterStats.init();
+        main.masterStats.getUnlockManager().unlockAll();
+
+        initialized = true;
+    }
+
+    public static void shutdown() {
+        if (app != null) {
+            app.exit();
+            app = null;
+        }
+    }
+
+    private static TextureData dummyTextureData(final Pixmap dummyPixmap) {
+        return new TextureData() {
+            @Override public TextureDataType getType() { return TextureDataType.Custom; }
+            @Override public boolean isPrepared() { return true; }
+            @Override public void prepare() {}
+            @Override public Pixmap consumePixmap() { return dummyPixmap; }
+            @Override public boolean disposePixmap() { return false; }
+            @Override public void consumeCustomData(int target) {}
+            @Override public int getWidth() { return dummyPixmap.getWidth(); }
+            @Override public int getHeight() { return dummyPixmap.getHeight(); }
+            @Override public Pixmap.Format getFormat() { return Pixmap.Format.RGBA8888; }
+            @Override public boolean useMipMaps() { return false; }
+            @Override public boolean isManaged() { return false; }
+        };
+    }
+
+    private static TextureAtlas buildHeadlessAtlas(String atlasPath, Texture dummyTex,
+            TextureAtlas.AtlasRegion fallback, Unsafe unsafe) throws Exception {
+        FileHandle fh = Gdx.files.absolute(atlasPath);
+        TextureAtlas.TextureAtlasData data = new TextureAtlas.TextureAtlasData(fh, fh.parent(), false);
+        Array<TextureAtlas.AtlasRegion> regions = new Array<>();
+        for (TextureAtlas.TextureAtlasData.Region r : data.getRegions()) {
+            TextureAtlas.AtlasRegion ar =
+                    (TextureAtlas.AtlasRegion) unsafe.allocateInstance(TextureAtlas.AtlasRegion.class);
+            ar.setTexture(dummyTex);
+            ar.name = r.name;
+            ar.index = r.index;
+            ar.packedWidth = Math.max(1, r.width);
+            ar.packedHeight = Math.max(1, r.height);
+            ar.originalWidth = Math.max(1, r.originalWidth);
+            ar.originalHeight = Math.max(1, r.originalHeight);
+            ar.offsetX = r.offsetX;
+            ar.offsetY = r.offsetY;
+            regions.add(ar);
+        }
+
+        TextureAtlas atlas = new TextureAtlas() {
+            @Override
+            public AtlasRegion findRegion(String name) {
+                AtlasRegion found = super.findRegion(name);
+                return found != null ? found : fallback;
+            }
+        };
+        Field regionsField = TextureAtlas.class.getDeclaredField("regions");
+        regionsField.setAccessible(true);
+        regionsField.set(atlas, regions);
+        return atlas;
+    }
+
+    private static void initDummyAtlases() throws Exception {
+        Field f = Unsafe.class.getDeclaredField("theUnsafe");
+        f.setAccessible(true);
+        Unsafe unsafe = (Unsafe) f.get(null);
+
+        Pixmap dummyPixmap = new Pixmap(256, 256, Pixmap.Format.RGBA8888);
+        Texture dummyTex = (Texture) unsafe.allocateInstance(Texture.class);
+        Field dataField = Texture.class.getDeclaredField("data");
+        dataField.setAccessible(true);
+        dataField.set(dummyTex, dummyTextureData(dummyPixmap));
+
+        TextureAtlas.AtlasRegion fallback =
+                (TextureAtlas.AtlasRegion) unsafe.allocateInstance(TextureAtlas.AtlasRegion.class);
+        fallback.setTexture(dummyTex);
+        fallback.name = "fallback";
+        fallback.packedWidth = 16;
+        fallback.packedHeight = 16;
+        fallback.originalWidth = 16;
+        fallback.originalHeight = 16;
+
+        Main.atlas = buildHeadlessAtlas("/home/thecatist/thecatist/snd/2d/atlas_image.atlas", dummyTex, fallback, unsafe);
+        Main.atlas_big = buildHeadlessAtlas("/home/thecatist/thecatist/snd/2dBig/atlas_image.atlas", dummyTex, fallback, unsafe);
+        Main.atlas_3d = Main.atlas;
+    }
+
+    public void startClassicRun(int difficultyIdx) {
+        this.pendingChoices.clear();
+        this.runEnded = false;
+        this.runVictory = false;
+        ContextConfig cfg = Mode.CLASSIC.getConfigs().get(difficultyIdx);
+        this.ctx = cfg.makeContext();
+        startCurrentLevelBattle();
+    }
+
+    public void startClassicRun(int difficultyIdx, PartyLayoutType layout) {
+        this.pendingChoices.clear();
+        this.runEnded = false;
+        this.runVictory = false;
+        ContextConfig cfg = Mode.CLASSIC.getConfigs().get(difficultyIdx);
+        Party party = Party.generate(0, HeroGenType.Normal, layout, new ArrayList<>());
+        this.ctx = cfg.makeContext(null, party);
+        startCurrentLevelBattle();
+    }
+
+    public void startCurrentLevelBattle() {
+        List<Hero> heroes = ctx.getParty().getHeroes();
+        List<Monster> monsters = new ArrayList<>();
+        for (MonsterType mt : ctx.getCurrentLevel().getMonsterList()) {
+            monsters.add(mt.makeEnt());
+        }
+        this.fl = new FightLog(ctx);
+        this.fl.registerStatUpdate(ctx.getStatsManager());
+        this.fl.resetForNewFight();
+        this.fl.setup(heroes, monsters);
+        this.fl.maybeStart();
+        this.fl.instantCatchup();
+        beginTurn();
+    }
+
+    private void instantSetSide(Ent ent, int sideIdx) {
+        EntDie die = ent.getDie();
+        die.setSide(sideIdx);
+        die.setState(Die.DieState.Stopped);
+    }
+
+    public void beginTurn() {
+        usedHeroesThisTurn.clear();
+        rerollsRemaining = 2;
+
+        Snapshot present = getPresent();
+        // 1. Roll monsters & enqueue their intents
+        for (EntState ms : present.getAliveMonsterStates()) {
+            Ent m = ms.getEnt();
+            instantSetSide(m, rng.nextInt(6));
+            DieTargetable dt = m.getDie().getTargetable();
+            if (dt != null && dt.isUsable(present)) {
+                List<Ent> valid = TargetingManager.getValidTargets(present, dt, false);
+                Ent target = valid.isEmpty() ? null : valid.get(rng.nextInt(valid.size()));
+                fl.addCommand(dt, target, true);
+            }
+        }
+        fl.instantCatchup();
+
+        // 2. Initial roll for all alive heroes (unlocked)
+        present = getPresent();
+        for (EntState hs : present.getAliveHeroStates()) {
+            instantSetSide(hs.getEnt(), rng.nextInt(6));
+        }
+    }
+
+    public boolean rerollHeroes(boolean[] lockMask) {
+        if (rerollsRemaining <= 0) return false;
+        rerollsRemaining--;
+        List<EntState> heroes = getPresent().getAliveHeroStates();
+        for (int i = 0; i < heroes.size(); i++) {
+            boolean locked = lockMask != null && i < lockMask.length && lockMask[i];
+            EntDie die = heroes.get(i).getEnt().getDie();
+            if (locked) {
+                die.setState(Die.DieState.Locked);
+            } else {
+                instantSetSide(heroes.get(i).getEnt(), rng.nextInt(6));
+            }
+        }
+        return true;
+    }
+
+    public List<LegalAction> getLegalActions() {
+        List<LegalAction> actions = new ArrayList<>();
+        Snapshot present = getPresent();
+
+        // Hero die actions
+        for (EntState hs : present.getAliveHeroStates()) {
+            Hero h = (Hero) hs.getEnt();
+            if (usedHeroesThisTurn.contains(h)) continue;
+            DieTargetable dt = h.getDie().getTargetable();
+            if (dt == null || !dt.isUsable(present)) continue;
+            Eff eff = dt.getDerivedEffects(present);
+            if (eff.getType() == EffType.空白) continue;
+            if (!eff.needsTarget()) {
+                actions.add(new LegalAction(LegalAction.Kind.USE_DIE, dt, null));
+            } else {
+                List<Ent> targets = TargetingManager.getValidTargets(present, dt, true);
+                for (Ent tgt : targets) {
+                    actions.add(new LegalAction(LegalAction.Kind.USE_DIE, dt, tgt));
+                }
+            }
+        }
+
+        // Available spells / abilities
+        List<TP<Ability, Boolean>> abilities = SpellUtils.getAvailableSpells(present);
+        for (TP<Ability, Boolean> tp : abilities) {
+            Ability ab = tp.a;
+            if (!ab.isUsable(present) || !present.isAbilityAvailable(ab)) continue;
+            if (ab instanceof Spell) {
+                Spell sp = (Spell) ab;
+                if (!sp.canCast(present) || present.getTotalMana() < present.getAbilityCost(sp)) continue;
+            }
+            Eff eff = ab.getDerivedEffects(present);
+            if (!eff.needsTarget()) {
+                actions.add(new LegalAction(LegalAction.Kind.CAST_ABILITY, ab, null));
+            } else {
+                List<Ent> targets = TargetingManager.getValidTargets(present, ab, true);
+                for (Ent tgt : targets) {
+                    actions.add(new LegalAction(LegalAction.Kind.CAST_ABILITY, ab, tgt));
+                }
+            }
+        }
+
+        actions.add(new LegalAction(LegalAction.Kind.END_TURN, null, null));
+        return actions;
+    }
+
+    public boolean stepAction(LegalAction action) {
+        if (action.kind == LegalAction.Kind.END_TURN) {
+            endPlayerTurn();
+            return true;
+        }
+        if (action.kind == LegalAction.Kind.USE_DIE) {
+            Hero h = (Hero) action.targetable.getSource();
+            usedHeroesThisTurn.add(h);
+        }
+        fl.addCommand(action.targetable, action.target, false);
+        fl.instantCatchup();
+        fl.checkEnd();
+        if (isBattleOver()) {
+            ctx.getStatsManager().endOfFight(fl.makeSnapshot(), isVictory());
+            return false;
+        }
+        return true;
+    }
+
+    public void endPlayerTurn() {
+        fl.enemyTurn();
+        fl.instantCatchup();
+        if (isBattleOver()) {
+            ctx.getStatsManager().endOfFight(fl.makeSnapshot(), isVictory());
+        } else {
+            fl.resetTurn(true);
+            fl.instantCatchup();
+            if (isBattleOver()) {
+                ctx.getStatsManager().endOfFight(fl.makeSnapshot(), isVictory());
+            } else {
+                beginTurn();
+            }
+        }
+    }
+
+    public boolean isBattleOver() {
+        Snapshot present = getPresent();
+        return present.isEnd() || present.isVictory() || present.isLoss()
+                || present.getAliveHeroStates().isEmpty()
+                || present.getAliveMonsterStates().isEmpty();
+    }
+
+    public boolean isVictory() {
+        Snapshot present = getPresent();
+        return present.isVictory() || (!present.getAliveHeroStates().isEmpty() && present.getAliveMonsterStates().isEmpty());
+    }
+
+    public Snapshot getPresent() {
+        return fl == null ? null : fl.getSnapshot(FightLog.Temporality.Present);
+    }
+
+    public Snapshot getFuture() {
+        return fl == null ? null : fl.getSnapshot(FightLog.Temporality.Future);
+    }
+
+    public DungeonContext getContext() {
+        return ctx;
+    }
+
+    public FightLog getFightLog() {
+        return fl;
+    }
+
+    public int getRerollsRemaining() {
+        return rerollsRemaining;
+    }
+
+    public boolean isHeroUsedThisTurn(Hero h) {
+        return usedHeroesThisTurn.contains(h);
+    }
+
+    // --- Modifier space (reserved for Unfair/Cursed stages; empty in Stage 1 Normal mode) ---
+
+    public List<Modifier> getActiveModifiers() {
+        return ctx.getCurrentModifiers();
+    }
+
+    public void addModifier(Modifier mod) {
+        if (mod != null) {
+            ctx.addModifier(mod);
+        }
+    }
+
+    // --- Full 1-20 Run & Post-Battle Progression ---
+
+    public boolean isRunEnded() {
+        return runEnded;
+    }
+
+    public boolean isRunVictory() {
+        return runVictory;
+    }
+
+    public boolean hasPendingChoices() {
+        return !pendingChoices.isEmpty();
+    }
+
+    public List<Choosable> getPendingChoiceOptions() {
+        if (pendingChoices.isEmpty()) return new ArrayList<>();
+        return pendingChoices.get(0).getOptions();
+    }
+
+    public void chooseOption(int index) {
+        Choosable chosen = chooseOptionRaw(index);
+        // If an item was added to bag, auto-equip onto the best hero according to die-face delta
+        if (chosen instanceof Item) {
+            autoEquipBestHero((Item) chosen);
+        }
+        if (pendingChoices.isEmpty() && !runEnded) {
+            startCurrentLevelBattle();
+        }
+    }
+
+    public Choosable chooseOptionRaw(int index) {
+        if (pendingChoices.isEmpty()) return null;
+        ChoicePhase cp = pendingChoices.remove(0);
+        List<Choosable> opts = cp.getOptions();
+        if (opts == null || opts.isEmpty()) return null;
+        int safeIdx = Math.max(0, Math.min(index, opts.size() - 1));
+        Choosable chosen = opts.get(safeIdx);
+        chosen.onChoose(ctx, 0);
+        for (int i = 0; i < opts.size(); i++) {
+            if (i != safeIdx) {
+                opts.get(i).onReject(ctx);
+            }
+        }
+        return chosen;
+    }
+
+    public void equipItemToSlot(Hero hero, Item item, int slot) {
+        if (hero != null && item != null && item.canEquip(hero)) {
+            hero.addItem(item, slot);
+            ctx.getParty().removeItem(item);
+        }
+    }
+
+    public void finishPendingChoicesIfEmpty() {
+        if (pendingChoices.isEmpty() && !runEnded) {
+            startCurrentLevelBattle();
+        }
+    }
+
+    /**
+     * Optimizes equipment across all heroes and unequipped bag items until no single
+     * equip/replace move increases total evaluated die-face utility.
+     */
+    public void optimizePartyEquipment() {
+        if (ctx == null || ctx.getParty() == null) return;
+        List<Item> forced = ctx.getParty().getForcedItems();
+        List<Hero> heroes = ctx.getParty().getHeroes();
+
+        // Collect all non-forced equipped items back into bag, then greedily assign best (hero, slot, item)
+        for (Hero h : heroes) {
+            List<Item> equipped = new ArrayList<>(h.getItems());
+            for (Item it : equipped) {
+                if (forced != null && forced.contains(it)) continue;
+                h.removeItem(it);
+                ctx.getParty().addItem(it);
+            }
+            h.getBlankState();
+        }
+
+        // Greedy assignment: repeatedly pick the (item, hero, slot) with maximum positive delta
+        for (int iter = 0; iter < 32; iter++) {
+            List<Item> bag = new ArrayList<>(ctx.getParty().getItems());
+            if (bag.isEmpty()) break;
+
+            Item bestItem = null;
+            Hero bestHero = null;
+            int bestSlot = -1;
+            float bestDelta = 1e-4f;
+
+            for (Item it : bag) {
+                if (it == null) continue;
+                for (Hero h : heroes) {
+                    if (!it.canEquip(h)) continue;
+                    int slots = h.getNumberItemSlots();
+                    if (slots <= 0) continue;
+                    List<Item> cur = h.getItems();
+                    if (cur.size() >= slots) continue;
+                    float before = evaluateHeroSidesValue(h);
+                    int slot = cur.size();
+                    h.addItem(it, slot);
+                    h.getBlankState();
+                    float after = evaluateHeroSidesValue(h);
+                    h.removeItem(it);
+                    h.getBlankState();
+
+                    float delta = after - before;
+                    if (Math.abs(delta) < 1e-5f && it.hasTier()) {
+                        delta += 0.1f * it.getTier();
+                    }
+                    if (delta > bestDelta) {
+                        bestDelta = delta;
+                        bestItem = it;
+                        bestHero = h;
+                        bestSlot = slot;
+                    }
+                }
+            }
+
+            if (bestItem == null || bestHero == null) break;
+            bestHero.addItem(bestItem, bestSlot);
+            bestHero.getBlankState();
+            ctx.getParty().removeItem(bestItem);
+        }
+
+        // Permute non-forced items per hero to find the best sequential trigger order
+        for (Hero h : heroes) {
+            optimizeHeroItemOrder(h, forced);
+        }
+    }
+
+    public void refreshBattleSnapshots() {
+        if (fl != null) {
+            fl.somethingChangedAllSnapshots();
+            fl.recalculateToFuture();
+        }
+    }
+
+    public static class LoadoutSnapshot {
+        public final List<List<Item>> heroItems;
+        public final List<Item> bagItems;
+
+        public LoadoutSnapshot(List<List<Item>> heroItems, List<Item> bagItems) {
+            this.heroItems = heroItems;
+            this.bagItems = bagItems;
+        }
+    }
+
+    public LoadoutSnapshot captureLoadout() {
+        List<Hero> heroes = ctx.getParty().getHeroes();
+        List<List<Item>> hItems = new ArrayList<>(heroes.size());
+        for (Hero h : heroes) {
+            hItems.add(new ArrayList<>(h.getItems()));
+        }
+        List<Item> bag = new ArrayList<>(ctx.getParty().getItems());
+        return new LoadoutSnapshot(hItems, bag);
+    }
+
+    public void applyLoadout(LoadoutSnapshot snap) {
+        if (snap == null || ctx == null || ctx.getParty() == null) return;
+        List<Hero> heroes = ctx.getParty().getHeroes();
+        List<Item> forced = ctx.getParty().getForcedItems();
+        // Clear non-forced items from heroes
+        for (Hero h : heroes) {
+            for (Item it : new ArrayList<>(h.getItems())) {
+                if (forced != null && forced.contains(it)) continue;
+                h.removeItem(it);
+            }
+        }
+        ctx.getParty().clearBagItems();
+        for (Item it : snap.bagItems) {
+            ctx.getParty().addItem(it);
+        }
+        for (int i = 0; i < Math.min(heroes.size(), snap.heroItems.size()); i++) {
+            Hero h = heroes.get(i);
+            for (Item it : snap.heroItems.get(i)) {
+                if (forced != null && forced.contains(it)) continue;
+                if (it.canEquip(h) && h.getItems().size() < h.getNumberItemSlots()) {
+                    h.addItem(it, h.getItems().size());
+                }
+            }
+            h.getBlankState();
+        }
+    }
+
+    /**
+     * Generates up to {@code maxCandidates} distinct party loadouts for Scheme 2 Value Reranking:
+     * Candidate 0 is the static heuristic optimum; remaining candidates explore equipping
+     * unequipped bag items (e.g. Memory/Balisong/Spellbook) or swapping items across heroes.
+     */
+    public List<LoadoutSnapshot> generateCandidateLoadouts(int maxCandidates) {
+        List<LoadoutSnapshot> cands = new ArrayList<>();
+        if (ctx == null || ctx.getParty() == null) return cands;
+
+        optimizePartyEquipment();
+        LoadoutSnapshot base = captureLoadout();
+        cands.add(base);
+
+        List<Hero> heroes = ctx.getParty().getHeroes();
+        List<Item> forced = ctx.getParty().getForcedItems();
+        Set<String> seenKeys = new HashSet<>();
+        seenKeys.add(loadoutKey(base));
+
+        // Try equipping each unequipped bag item onto an eligible hero (replacing last slot if full)
+        for (Item bagItem : new ArrayList<>(base.bagItems)) {
+            if (cands.size() >= maxCandidates) break;
+            for (int hIdx = 0; hIdx < heroes.size(); hIdx++) {
+                if (cands.size() >= maxCandidates) break;
+                Hero h = heroes.get(hIdx);
+                if (!bagItem.canEquip(h) || h.getNumberItemSlots() <= 0) continue;
+
+                applyLoadout(base);
+                List<Item> cur = h.getItems();
+                if (cur.size() >= h.getNumberItemSlots()) {
+                    Item toReplace = null;
+                    for (int s = cur.size() - 1; s >= 0; s--) {
+                        if (forced == null || !forced.contains(cur.get(s))) {
+                            toReplace = cur.get(s);
+                            break;
+                        }
+                    }
+                    if (toReplace == null) continue;
+                    h.removeItem(toReplace);
+                    ctx.getParty().addItem(toReplace);
+                }
+                h.addItem(bagItem, h.getItems().size());
+                ctx.getParty().removeItem(bagItem);
+                optimizeHeroItemOrder(h, forced);
+
+                LoadoutSnapshot cand = captureLoadout();
+                String key = loadoutKey(cand);
+                if (seenKeys.add(key)) {
+                    cands.add(cand);
+                }
+            }
+        }
+
+        applyLoadout(base);
+        return cands;
+    }
+
+    private String loadoutKey(LoadoutSnapshot snap) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < snap.heroItems.size(); i++) {
+            sb.append(i).append(':');
+            for (Item it : snap.heroItems.get(i)) {
+                sb.append(it.getName()).append(',');
+            }
+            sb.append(';');
+        }
+        return sb.toString();
+    }
+
+    private void optimizeHeroItemOrder(Hero h, List<Item> forced) {
+        List<Item> all = new ArrayList<>(h.getItems());
+        List<Item> movable = new ArrayList<>();
+        for (Item it : all) {
+            if (forced == null || !forced.contains(it)) {
+                movable.add(it);
+            }
+        }
+        if (movable.size() < 2 || movable.size() > 4) return;
+
+        float bestScore = evaluateHeroSidesValue(h);
+        List<Item> bestOrder = new ArrayList<>(movable);
+        List<List<Item>> perms = new ArrayList<>();
+        permuteItems(movable, 0, perms);
+
+        for (List<Item> order : perms) {
+            for (Item it : movable) h.removeItem(it);
+            for (Item it : order) h.addItem(it, h.getItems().size());
+            h.getBlankState();
+            float score = evaluateHeroSidesValue(h);
+            if (score > bestScore + 1e-5f) {
+                bestScore = score;
+                bestOrder = new ArrayList<>(order);
+            }
+        }
+        for (Item it : movable) h.removeItem(it);
+        for (Item it : bestOrder) h.addItem(it, h.getItems().size());
+        h.getBlankState();
+    }
+
+    private void permuteItems(List<Item> items, int start, List<List<Item>> out) {
+        if (start == items.size() - 1) {
+            out.add(new ArrayList<>(items));
+            return;
+        }
+        for (int i = start; i < items.size(); i++) {
+            Item tmp = items.get(start);
+            items.set(start, items.get(i));
+            items.set(i, tmp);
+            permuteItems(items, start + 1, out);
+            items.set(i, items.get(start));
+            items.set(start, tmp);
+        }
+    }
+
+    private void collectChoicePhases(Phase p) {
+        if (p instanceof ChoicePhase) {
+            ChoicePhase cp = (ChoicePhase) p;
+            if (cp.getOptions() != null && !cp.getOptions().isEmpty()) {
+                pendingChoices.add(cp);
+            }
+            return;
+        }
+        if (p instanceof TransformPhase) {
+            try {
+                Method m = p.getClass().getDeclaredMethod("makePhase", DungeonContext.class);
+                m.setAccessible(true);
+                Phase generated = (Phase) m.invoke(p, ctx);
+                if (generated != null && generated != p) {
+                    collectChoicePhases(generated);
+                }
+                return;
+            } catch (Exception ignored) {
+                // fallback to p.get(ctx)
+            }
+        }
+        List<Phase> sub = p.get(ctx);
+        if (sub != null && !sub.isEmpty()) {
+            for (Phase sp : sub) {
+                if (sp != null && sp != p) {
+                    collectChoicePhases(sp);
+                }
+            }
+        }
+    }
+
+    public void advanceAfterBattle() {
+        if (!isBattleOver()) return;
+        if (!isVictory()) {
+            runEnded = true;
+            runVictory = false;
+            return;
+        }
+        Phase next = ctx.onWinLevel();
+        if (next instanceof RunEndPhase) {
+            runEnded = true;
+            runVictory = true;
+            return;
+        }
+        pendingChoices.clear();
+        List<Phase> levelPhases = new ArrayList<>();
+        ctx.addPhasesFromCurrentLevel(levelPhases);
+        for (Phase p : levelPhases) {
+            collectChoicePhases(p);
+        }
+        if (pendingChoices.isEmpty()) {
+            startCurrentLevelBattle();
+        }
+    }
+
+    public float evaluateHeroSidesValue(Hero hero) {
+        EntState fresh = new EntState(hero, null, ctx.getModifierGlobalsIncludingLinked());
+        float total = 0f;
+        for (EntSideState side : fresh.getAllSideStates()) {
+            Eff eff = side.getCalculatedEffect();
+            if (eff.getType() != EffType.空白) {
+                total += EntSide.getValueFromEffect(eff, 1, hero.getEntType(), true);
+            }
+        }
+        return total;
+    }
+
+    /**
+     * Computes the die-face utility delta (after - before) if {@code item} is equipped on {@code hero}.
+     * Used as an initial heuristic prior for item-equipping weights (zero side-effect on hero state).
+     */
+    public float evaluateItemEquipDelta(Hero hero, Item item) {
+        if (hero == null || item == null || !item.canEquip(hero)) return Float.NEGATIVE_INFINITY;
+        float before = evaluateHeroSidesValue(hero);
+        List<Item> existing = new ArrayList<>(hero.getItems());
+        int slots = hero.getNumberItemSlots();
+        if (slots <= 0) return Float.NEGATIVE_INFINITY;
+
+        Item replaced = null;
+        int targetSlot = existing.size() < slots ? existing.size() : 0;
+        if (targetSlot < existing.size()) {
+            replaced = existing.get(targetSlot);
+        }
+        hero.addItem(item, targetSlot);
+        hero.getBlankState();
+        float after = evaluateHeroSidesValue(hero);
+
+        // Restore original items
+        hero.removeItem(item);
+        if (replaced != null) {
+            hero.addItem(replaced, targetSlot);
+        }
+        hero.getBlankState();
+
+        float delta = after - before;
+        if (Math.abs(delta) < 1e-5f && item.hasTier()) {
+            delta += 0.1f * item.getTier();
+        }
+        return delta;
+    }
+
+    public void autoEquipBestHero(Item item) {
+        Hero bestHero = null;
+        float bestScore = Float.NEGATIVE_INFINITY;
+        for (Hero h : ctx.getParty().getHeroes()) {
+            if (!item.canEquip(h)) continue;
+            float score = evaluateItemEquipDelta(h, item);
+            if (score > bestScore) {
+                bestScore = score;
+                bestHero = h;
+            }
+        }
+        if (bestHero != null) {
+            int slots = bestHero.getNumberItemSlots();
+            int currentCount = bestHero.getItems().size();
+            int slot = currentCount < slots ? currentCount : 0;
+            bestHero.addItem(item, slot);
+            ctx.getParty().removeItem(item);
+        }
+    }
+}

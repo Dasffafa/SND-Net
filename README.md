@@ -1,0 +1,39 @@
+# SND-Net
+
+基于 Entity Transformer + PPO 的 *Slice & Dice* 无头强化学习 AI。
+
+## 环境要求
+- JDK 17+（已在 OpenJDK 21 验证）
+- Python 3.10+、`torch`、`numpy`
+- 本地或目标机器上的 *Slice & Dice* 游戏资源目录（默认 `/home/thecatist/thecatist/snd`，可通过环境变量 `SND_GAME_DIR` 指定）
+
+## 快速开始（在 4060 电脑上运行）
+
+### 1. 编译 Java 无头引擎与 Gym 服务端
+```bash
+export SND_GAME_DIR=/path/to/snd
+javac -cp "$SND_GAME_DIR" -d build envs/HeadlessBattleController.java envs/HeadlessGymServer.java
+```
+
+### 2. 启动训练（RTX 4060 推荐预设）
+```bash
+SND_GAME_DIR="$SND_GAME_DIR" python3 -u -m snd_net.train_ppo \
+  --preset rtx4060 \
+  --rollout-steps 1024 \
+  --minibatch 256 \
+  --updates 10000 \
+  --save-dir checkpoints \
+  --save-every 500
+```
+中断后断点续训：
+```bash
+SND_GAME_DIR="$SND_GAME_DIR" python3 -u -m snd_net.train_ppo \
+  --preset rtx4060 --resume checkpoints/snd_net_u2000.pt --updates 10000
+```
+
+### 3. 生成人类可读复盘与原版游戏 Paste 导入码
+```bash
+SND_GAME_DIR="$SND_GAME_DIR" python3 -m snd_net.eval_replay \
+  --preset rtx4060 --ckpt checkpoints/snd_net_u2000.pt --seed 1001
+```
+生成的战报保存在 `replays/replay_latest.md`，其中每一关附带可直接粘贴进 *Slice & Dice* 主菜单 **Paste** 的原生 `SaveState` 存档码。

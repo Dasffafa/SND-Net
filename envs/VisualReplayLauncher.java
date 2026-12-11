@@ -32,10 +32,13 @@ import com.tann.dice.gameplay.phase.gameplay.EnemyRollingPhase;
 import com.tann.dice.gameplay.phase.gameplay.PlayerRollingPhase;
 import com.tann.dice.gameplay.phase.gameplay.TargetingPhase;
 import com.tann.dice.gameplay.save.SaveState;
+import com.tann.dice.gameplay.save.settings.option.OptionLib;
 import com.tann.dice.platform.audio.DefaultSoundHandler;
 import com.tann.dice.platform.control.desktop.ItchControl;
 import com.tann.dice.screens.dungeon.DungeonScreen;
 import com.tann.dice.screens.dungeon.panels.entPanel.EntPanelCombat;
+import com.tann.dice.statics.bullet.BulletStuff;
+import com.tann.dice.util.FontWrapper;
 import com.tann.dice.util.TannFont;
 import com.tann.dice.util.tp.TP;
 
@@ -191,15 +194,16 @@ public class VisualReplayLauncher {
             Gdx.gl.glDisable(GL20.GL_BLEND);
             batch.begin();
 
-            if (TannFont.font != null) {
+            FontWrapper fw = FontWrapper.getFont();
+            if (fw != null && (!fw.isTannFont() || TannFont.font != null)) {
                 batch.setColor(Color.GOLD);
-                TannFont.font.drawString(batch, hudStatus, 12f, sh - 18f);
+                fw.drawString(batch, hudStatus, 12f, sh - 18f);
                 batch.setColor(Color.WHITE);
-                TannFont.font.drawString(batch, hudDetail, 12f, sh - 34f);
+                fw.drawString(batch, hudDetail, 12f, sh - 34f);
 
-                TannFont.font.drawString(batch, paused ? "继续(Space)" : "暂停(Space)", sw - 256f, sh - 26f);
-                TannFont.font.drawString(batch, "单步(N)", sw - 166f, sh - 26f);
-                TannFont.font.drawString(batch, String.format("倍速 %.1fx", speedMult), sw - 92f, sh - 26f);
+                fw.drawString(batch, paused ? "继续(Space)" : "暂停(Space)", sw - 256f, sh - 26f);
+                fw.drawString(batch, "单步(N)", sw - 166f, sh - 26f);
+                fw.drawString(batch, String.format("倍速 %.1fx", speedMult), sw - 92f, sh - 26f);
             }
         }
 
@@ -387,6 +391,12 @@ public class VisualReplayLauncher {
 
             if (lvl != currentLevelLoaded) {
                 // 仅在进入新关卡时加载一次，避免战斗中重建屏幕打断攻击/死亡动画
+                if (OptionLib.FONT.c() != 5) {
+                    OptionLib.FONT.setValue(5, false);
+                }
+                if (BulletStuff.cam == null) {
+                    BulletStuff.init();
+                }
                 SaveState ss = SaveState.loadPasteModeString(paste, false);
                 if (ss != null) {
                     currentLevelLoaded = lvl;

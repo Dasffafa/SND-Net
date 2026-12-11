@@ -34,6 +34,8 @@ SND_GAME_DIR="$SND_GAME_DIR" python3 -u -m snd_net.train_ppo \
 
 每个无头 JVM 默认限制为 `-Xmx1g`（可用 `SND_JAVA_MAX_HEAP=768m` 调整）；若仍内存紧张，请减少 `--num-envs`。
 
+普通模式中的可选调整项（tweak）默认自动跳过（100% 不选）；设置 `SND_SKIP_OPTIONAL_TWEAKS=0` 可恢复为交给模型选择，供后续一并训练。
+
 ### 3. 生成人类可读文本战报与单关 Paste 导入码
 ```bash
 SND_GAME_DIR="$SND_GAME_DIR" python3 -m snd_net.eval_replay \

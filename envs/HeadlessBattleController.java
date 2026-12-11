@@ -777,10 +777,43 @@ public class HeadlessBattleController {
         }
     }
 
+    private static final boolean SKIP_OPTIONAL_TWEAKS =
+            !"0".equals(System.getenv("SND_SKIP_OPTIONAL_TWEAKS"));
+
+    private static boolean isOptionalTweakChoice(ChoicePhase cp) {
+        List<Choosable> opts = cp.getOptions();
+        if (opts == null || opts.isEmpty()) return false;
+        boolean hasModifier = false;
+        for (Choosable c : opts) {
+            if (c instanceof Modifier) {
+                hasModifier = true;
+            } else if (!"skip".equals(c.getName())) {
+                return false;
+            }
+        }
+        if (!hasModifier) return false;
+        try {
+            Field typeField = ChoicePhase.class.getDeclaredField("choiceType");
+            typeField.setAccessible(true);
+            Object choiceType = typeField.get(cp);
+            Field styleField = choiceType.getClass().getDeclaredField("cs");
+            styleField.setAccessible(true);
+            return "Optional".equals(String.valueOf(styleField.get(choiceType)));
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
     private void collectChoicePhases(Phase p) {
         if (p instanceof ChoicePhase) {
             ChoicePhase cp = (ChoicePhase) p;
             if (cp.getOptions() != null && !cp.getOptions().isEmpty()) {
+                if (SKIP_OPTIONAL_TWEAKS && isOptionalTweakChoice(cp)) {
+                    for (Choosable c : cp.getOptions()) {
+                        c.onReject(ctx);
+                    }
+                    return;
+                }
                 pendingChoices.add(cp);
             }
             return;

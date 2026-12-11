@@ -61,6 +61,8 @@ import com.tann.dice.util.tp.TP;
 
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
 import java.io.PrintStream;
@@ -320,6 +322,49 @@ public class LivePlayLauncher {
         }
     }
 
+    private static final boolean SKIP_OPTIONAL_TWEAKS =
+            !"0".equals(System.getenv("SND_SKIP_OPTIONAL_TWEAKS"));
+
+    private static boolean isOptionalTweakChoice(ChoicePhase cp) {
+        List<Choosable> opts = cp.getOptions();
+        if (opts == null || opts.isEmpty()) return false;
+        boolean hasModifier = false;
+        for (Choosable c : opts) {
+            if (c instanceof Modifier) {
+                hasModifier = true;
+            } else if (!"skip".equals(c.getName())) {
+                return false;
+            }
+        }
+        if (!hasModifier) return false;
+        try {
+            Field typeField = ChoicePhase.class.getDeclaredField("choiceType");
+            typeField.setAccessible(true);
+            Object choiceType = typeField.get(cp);
+            Field styleField = choiceType.getClass().getDeclaredField("cs");
+            styleField.setAccessible(true);
+            return "Optional".equals(String.valueOf(styleField.get(choiceType)));
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private static void skipOptionalTweakChoice(ChoicePhase cp) {
+        try {
+            Method choose = ChoicePhase.class.getDeclaredMethod("choose", List.class, boolean.class);
+            choose.setAccessible(true);
+            choose.invoke(cp, Collections.emptyList(), true);
+        } catch (Exception e) {
+            List<Choosable> opts = cp.getOptions();
+            if (liveCtx != null && opts != null) {
+                for (Choosable c : opts) {
+                    c.onReject(liveCtx);
+                }
+            }
+            PhaseManager.get().popPhase(ChoicePhase.class);
+        }
+    }
+
     private static void waitUntilActionable(long baseDelayMs) throws InterruptedException {
         while (true) {
             // 若用户点了暂停，阻塞等待继续或单步
@@ -336,6 +381,11 @@ public class LivePlayLauncher {
                 runOnRenderAndWait(() -> {
                     ensureOverlayOnTop();
                     Phase p = PhaseManager.get().getPhase();
+                    if (p instanceof ChoicePhase && SKIP_OPTIONAL_TWEAKS
+                            && isOptionalTweakChoice((ChoicePhase) p)) {
+                        skipOptionalTweakChoice((ChoicePhase) p);
+                        return;
+                    }
                     if (p instanceof RunEndPhase) {
                         ready.set(true);
                         return;
@@ -406,6 +456,16 @@ public class LivePlayLauncher {
         Phase curPhase = curPhaseRef.get();
 
         if (curPhase instanceof ChoicePhase) {
+            if (SKIP_OPTIONAL_TWEAKS && isOptionalTweakChoice((ChoicePhase) curPhase)) {
+                runOnRenderAndWait(() -> {
+                    Phase live = PhaseManager.get().getPhase();
+                    if (live instanceof ChoicePhase) {
+                        skipOptionalTweakChoice((ChoicePhase) live);
+                    }
+                });
+                waitUntilActionable(baseDelayMs);
+                return buildObsJson();
+            }
             runOnRenderAndWait(() -> {
                 ensureOverlayOnTop();
                 hudStatus = String.format("V=%+.3f  P_win=%.1f%%", val, pwin * 100f);

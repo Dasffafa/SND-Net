@@ -80,9 +80,9 @@ def generate_replay_from_model(
                 for i, h in enumerate(obs_raw["heroes"]):
                     h_name = clean_tag(labels["hero_names"][i]) if i < len(labels["hero_names"]) else f"Hero#{i}"
                     h_side = clean_tag(h.get("up_desc") or (labels["hero_up_descs"][i] if i < len(labels["hero_up_descs"]) else "?"))
-                    status = "阵亡" if h["dead"] else f"HP={h['hp']}/{h['max_hp']} �?{h['shields']} 预计受击={h['incoming']}"
+                    status = "阵亡" if h["dead"] else f"HP={h['hp']}/{h['max_hp']} 盾={h['shields']} 预计受击={h['incoming']}"
                     lock_tag = " [已锁]" if h.get("locked") else ""
-                    log(f"  英雄 {i}: {h_name:<12} | {status:<28} | 当前�? {h_side}{lock_tag}")
+                    log(f"  英雄 {i}: {h_name:<12} | {status:<28} | 当前面: {h_side}{lock_tag}")
                 for i, m in enumerate(obs_raw["monsters"]):
                     m_name = clean_tag(labels["monster_names"][i]) if i < len(labels["monster_names"]) else f"Monster#{i}"
                     m_int = clean_tag(m.get("up_desc") or (labels["monster_intents"][i] if i < len(labels["monster_intents"]) else "?"))
@@ -281,9 +281,9 @@ def format_trace_step(
                 sides = h.get("sides", [])
                 side_str = format_eff_short(sides[up_i], eff_names) if 0 <= up_i < len(sides) else "?"
             side_str = clean_tag(side_str)
-            status = "阵亡" if h["dead"] else f"HP={h['hp']}/{h['max_hp']} �?{h['shields']} 预计受击={h['incoming']}"
+            status = "阵亡" if h["dead"] else f"HP={h['hp']}/{h['max_hp']} 盾={h['shields']} 预计受击={h['incoming']}"
             lock_tag = " [已锁]" if h.get("locked") else ""
-            out.append(f"  英雄 {i}: {h_name:<12} | {status:<28} | 当前�? {side_str}{lock_tag}")
+            out.append(f"  英雄 {i}: {h_name:<12} | {status:<28} | 当前面: {side_str}{lock_tag}")
         for i, m in enumerate(obs_raw.get("monsters", [])):
             m_name = clean_tag(m_names[i]) if i < len(m_names) else f"Monster#{i}"
             int_str = clean_tag(m.get("up_desc")) if m.get("up_desc") else format_eff_short(m.get("up_eff"), eff_names)

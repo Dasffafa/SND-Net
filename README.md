@@ -37,4 +37,11 @@ SND_GAME_DIR="$SND_GAME_DIR" python3 -u -m snd_net.train_ppo \
 SND_GAME_DIR="$SND_GAME_DIR" python3 -m snd_net.eval_replay \
   --preset rtx4060 --ckpt checkpoints/snd_net_u2000.pt --seed 1001
 ```
-生成的战报保存在 `replays/replay_latest.md`，其中每一关附带可直接粘贴进 *Slice & Dice* 主菜单 **Paste** 的原生 `SaveState` 存档码。
+生成的战报保存在 `replays/replay_latest.md`，训练时每次刷新最高关卡或保存断点还会自动生成 `.md` 战报与 `.replay.json` 录像文件。
+
+### 4. 在真实游戏窗口中播放录像（用于录屏制作对比视频，不修改 `snd` 目录）
+```bash
+javac -cp "$SND_GAME_DIR" -d build envs/VisualReplayLauncher.java
+java -cp "build:$SND_GAME_DIR" VisualReplayLauncher replays/best_lvl18_u500.replay.json 700
+```
+*(Windows 下将冒号 `:` 替换为分号 `;`，`700` 为每步播放间隔毫秒数，窗口标题栏会实时显示 `V(s)`、`P_win` 和当前 AI 动作。)*

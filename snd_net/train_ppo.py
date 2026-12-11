@@ -142,6 +142,7 @@ def run_training(args: argparse.Namespace) -> None:
     battle_ids = [i * 1000000 for i in range(n_envs)]
     ep_returns = [0.0 for _ in range(n_envs)]
     ep_trace_lines: list[list[str]] = [[] for _ in range(n_envs)]
+    ep_replay_events: list[list[dict]] = [[] for _ in range(n_envs)]
     ep_trace_lvl: list[int] = [-1 for _ in range(n_envs)]
     ep_trace_turn: list[int] = [-1 for _ in range(n_envs)]
     ep_trace_phase: list[str] = ["" for _ in range(n_envs)]
@@ -150,6 +151,7 @@ def run_training(args: argparse.Namespace) -> None:
     eff_names = envs[0].eff_names
     best_ep_id = -1
     best_ep_trace: list[str] = []
+    best_ep_events: list[dict] = []
     ep_wins = 0
     ep_losses = 0
     max_level_seen = 1
@@ -180,11 +182,20 @@ def run_training(args: argparse.Namespace) -> None:
                     val = float(vals[e_i])
                     pwin = float(pwins[e_i])
                     lvl = int(obs_raw_list[e_i].get("level", 1))
+                    turn_cur = int(obs_raw_list[e_i].get("turn", 0))
                     phase_cur = obs_raw_list[e_i]["phase"]
-                    if phase_cur in ("PARTY_SELECT", "LEVEL_END_HERO", "LEVEL_END_ITEM") or (
-                        phase_cur in ("ROLLING", "TARGETING") and ep_trace_phase[e_i] not in ("ROLLING", "TARGETING")
-                    ):
+                    need_turn_paste = phase_cur in ("ROLLING", "TARGETING") and (
+                        ep_trace_phase[e_i] not in ("ROLLING", "TARGETING") or turn_cur != ep_trace_turn[e_i]
+                    )
+                    if phase_cur in ("PARTY_SELECT", "LEVEL_END_HERO", "LEVEL_END_ITEM") or need_turn_paste:
                         ep_cached_labels[e_i] = envs[e_i].get_trace_labels()
+                        if need_turn_paste and ep_cached_labels[e_i].get("paste_str"):
+                            ep_replay_events[e_i].append({
+                                "t": "STATE",
+                                "lvl": lvl,
+                                "turn": turn_cur,
+                                "paste": ep_cached_labels[e_i]["paste_str"],
+                            })
 
                     if is_roll:
                         stop_dist = Bernoulli(logits=out["stop_logit"][e_i])
@@ -217,6 +228,14 @@ def run_training(args: argparse.Namespace) -> None:
                                 parts.append(f"{hn}:{'锁' if lock_sample[hi] else '重掷'}({sd})")
                             act_text = f"重掷 [{', '.join(parts)}]"
                         next_raw, reward, done, info = envs[e_i].step_rolling(lock_sample.tolist(), stop_act)
+                        ep_replay_events[e_i].append({
+                            "t": "ROLL",
+                            "lock": lock_sample.tolist(),
+                            "stop": stop_act,
+                            "val": round(val, 4),
+                            "pwin": round(pwin, 4),
+                            "text": act_text,
+                        })
                         act_idx = 0
                     else:
                         dist = Categorical(logits=out["act_logits"][e_i])
@@ -225,6 +244,18 @@ def run_training(args: argparse.Namespace) -> None:
                         stop_act = 0
                         lock_sample = np.zeros(len(enc.hero_alive_mask), dtype=np.int64)
                         act_text = describe_action_from_obs(obs_raw_list[e_i], ep_cached_labels[e_i], eff_names, act_idx)
+                        if phase_cur == "TARGETING" and 0 <= act_idx < len(obs_raw_list[e_i].get("actions", [])):
+                            a_obj = obs_raw_list[e_i]["actions"][act_idx]
+                            ep_replay_events[e_i].append({
+                                "t": "TARGETING",
+                                "kind": int(a_obj["kind"]),
+                                "src": int(a_obj["src_idx"]),
+                                "tgt_type": int(a_obj["tgt_type"]),
+                                "tgt_idx": int(a_obj["tgt_idx"]),
+                                "val": round(val, 4),
+                                "pwin": round(pwin, 4),
+                                "text": act_text,
+                            })
                         next_raw, reward, done, info = envs[e_i].step_action(act_idx)
 
                         # 方案2：进入新战斗且存在多个候选配装时，由价值头直接选最优配装
@@ -255,8 +286,10 @@ def run_training(args: argparse.Namespace) -> None:
                         max_level_seen = fin_lvl
                         best_ep_id = ep_ids[e_i]
                         best_ep_trace = list(ep_trace_lines[e_i])
+                        best_ep_events = list(ep_replay_events[e_i])
                     elif ep_ids[e_i] == best_ep_id:
                         best_ep_trace = list(ep_trace_lines[e_i])
+                        best_ep_events = list(ep_replay_events[e_i])
 
                     rec = StepRecord(
                         obs=enc,
@@ -306,6 +339,7 @@ def run_training(args: argparse.Namespace) -> None:
 
                         ep_ids[e_i] += 1
                         ep_trace_lines[e_i].clear()
+                        ep_replay_events[e_i].clear()
                         ep_trace_lvl[e_i] = -1
                         ep_trace_turn[e_i] = -1
                         ep_trace_phase[e_i] = ""
@@ -423,6 +457,7 @@ def run_training(args: argparse.Namespace) -> None:
                 trace_lines=best_ep_trace,
                 out_path=replay_path,
                 header_title=f"SND-Net 破纪录精确复盘 ({tag}, max_lvl={max_level_seen})",
+                replay_events=best_ep_events,
             )
             print(f"  -> [Record Replay saved] {replay_path}")
         if is_ckpt:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -168,6 +169,33 @@ def run_training(args: argparse.Namespace) -> None:
 
     if args.save_dir:
         Path(args.save_dir).mkdir(parents=True, exist_ok=True)
+
+    log_path: Path | None = None
+    if args.log_every > 0:
+        log_dir = Path(args.log_dir)
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = log_dir / f"train_{time.strftime('%Y%m%d_%H%M%S')}.jsonl"
+        header = {
+            "type": "run_start",
+            "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "device": str(device),
+            "preset": args.preset,
+            "difficulty": args.difficulty,
+            "num_envs": n_envs,
+            "rollout_steps": args.rollout_steps,
+            "minibatch": args.minibatch,
+            "epochs": args.epochs,
+            "updates": args.updates,
+            "start_update": start_update,
+            "lr": args.lr,
+            "clip": args.clip,
+            "ent_coef": args.ent_coef,
+            "seed": args.seed,
+            "params": sum(p.numel() for p in model.parameters()),
+        }
+        with log_path.open("w", encoding="utf-8") as f:
+            f.write(json.dumps(header, ensure_ascii=False) + "\n")
+        print(f"[SND-Net] Structured training log -> {log_path}")
 
     print(
         f"[SND-Net] device={device} preset={args.preset} num_envs={n_envs} "
@@ -521,21 +549,24 @@ def run_training(args: argparse.Namespace) -> None:
             f"alpha={model.item_prior_alpha.item():.3f} wins={ep_wins} losses={ep_losses} max_lvl={max_level_seen}"
         )
         is_ckpt = bool(args.save_dir and (update % args.save_every == 0 or update == args.updates))
+        is_periodic_replay = bool(args.replay_every > 0 and update % args.replay_every == 0)
         broke_record = max_level_seen > prev_max_lvl
+        replay_path: Path | None = None
         if is_ckpt:
             ckpt_path = Path(args.save_dir) / f"snd_net_u{update}.pt"
             torch.save({"model": model.state_dict(), "optimizer": optimizer.state_dict(), "update": update}, ckpt_path)
         if broke_record and best_ep_trace:
             tag = f"best_lvl{max_level_seen}_u{update}"
-            replay_path = Path(args.replay_dir) / f"{tag}.md"
+            record_path = Path(args.replay_dir) / f"{tag}.md"
             save_recorded_trace(
                 trace_lines=best_ep_trace,
-                out_path=replay_path,
+                out_path=record_path,
                 header_title=f"SND-Net 破纪录精确复盘 ({tag}, max_lvl={max_level_seen})",
             )
-            print(f"  -> [Record Replay saved] {replay_path}")
-        if is_ckpt:
-            tag = f"ckpt_u{update}"
+            print(f"  -> [Record Replay saved] {record_path}")
+        # 每 replay_every 次 update（或保存 checkpoint 时）生成一次评估复盘
+        if is_periodic_replay or is_ckpt:
+            tag = f"epoch_u{update}" if is_periodic_replay else f"ckpt_u{update}"
             replay_path = Path(args.replay_dir) / f"{tag}.md"
             generate_replay_from_model(
                 model=model,
@@ -543,10 +574,36 @@ def run_training(args: argparse.Namespace) -> None:
                 difficulty=args.difficulty,
                 seed=args.seed + 1001,
                 out_path=replay_path,
-                header_title=f"SND-Net 断点评估复盘 ({tag}, max_lvl={max_level_seen})",
+                header_title=f"SND-Net 周期评估复盘 ({tag}, max_lvl={max_level_seen})",
                 quiet=True,
             )
-            print(f"  -> [Ckpt Replay saved] {replay_path}")
+            print(f"  -> [Replay saved] {replay_path}")
+
+        # 每 N 次 update 写入一条结构化 JSONL 训练日志
+        if log_path is not None and (update % args.log_every == 0 or update == args.updates):
+            log_entry = {
+                "type": "update",
+                "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "update": update,
+                "updates_total": args.updates,
+                "samples": N,
+                "sps": round(sps, 2),
+                "loss": round(total_loss_sum / n_mb, 6),
+                "pi_loss": round(total_pi_loss / n_mb, 6),
+                "v_loss": round(total_v_loss / n_mb, 6),
+                "entropy": round(total_ent / n_mb, 6),
+                "ret": round(float(np.mean(completed_ep_rets)), 6) if completed_ep_rets else None,
+                "alpha": round(float(model.item_prior_alpha.item()), 6),
+                "wins": ep_wins,
+                "losses": ep_losses,
+                "max_level": max_level_seen,
+                "elapsed_sec": round(dt, 3),
+                "broke_record": broke_record,
+                "checkpoint": str(ckpt_path) if is_ckpt else None,
+                "replay": str(replay_path) if replay_path else None,
+            }
+            with log_path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(log_entry, ensure_ascii=False) + "\n")
 
     executor.shutdown(wait=True)
     for env in envs:
@@ -570,6 +627,9 @@ def main() -> None:
     p.add_argument("--save-dir", type=str, default="checkpoints")
     p.add_argument("--save-every", type=int, default=500)
     p.add_argument("--replay-dir", type=str, default="replays")
+    p.add_argument("--replay-every", type=int, default=50, help="每 N 次 update 生成一次评估 replay（<=0 关闭）")
+    p.add_argument("--log-dir", type=str, default="logs", help="结构化训练日志目录")
+    p.add_argument("--log-every", type=int, default=1, help="每 N 次 update 写一条 JSONL 日志（默认每次）")
     p.add_argument("--resume", type=str, default="", help="checkpoint 路径、目录，或 auto/latest")
     p.add_argument(
         "--auto-resume",

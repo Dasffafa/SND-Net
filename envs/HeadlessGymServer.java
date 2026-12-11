@@ -185,8 +185,7 @@ public class HeadlessGymServer {
         }
         for (EntState hs : present.getStates(true, null)) {
             prevHeroHp.put(hs.getEnt(), hs.getHp());
-            EntState fhs = future != null ? future.getState(hs.getEnt()) : null;
-            prevHeroIncoming.put(hs.getEnt(), fhs != null ? fhs.getIncomingDamage() : 0);
+            prevHeroIncoming.put(hs.getEnt(), hs.getIncomingDamage());
         }
         prevPhi = computeHpPhi(present);
     }
@@ -359,9 +358,8 @@ public class HeadlessGymServer {
             }
             prevHeroHp.put(h, currHp);
 
-            EntState fhs = future != null ? future.getState(h) : null;
             int prevInc = prevHeroIncoming.getOrDefault(h, 0);
-            int currInc = fhs != null ? fhs.getIncomingDamage() : 0;
+            int currInc = hs.getIncomingDamage();
             if (currInc < prevInc && !hs.isDead()) {
                 effBlock += (prevInc - currInc);
             }
@@ -665,7 +663,7 @@ public class HeadlessGymServer {
         sb.append(",\"max_hp\":").append(hs.getMaxHp());
         sb.append(",\"shields\":").append(hs.getShields());
         sb.append(",\"poison\":").append(hs.getPoisonDamageTaken());
-        sb.append(",\"incoming\":").append(fhs != null ? fhs.getIncomingDamage() : 0);
+        sb.append(",\"incoming\":").append(hs.getIncomingDamage());
         sb.append(",\"future_hp\":").append(fhs != null ? fhs.getHp() : hs.getHp());
         sb.append(",\"future_dead\":").append(fhs != null && fhs.isDead() ? 1 : 0);
         sb.append(",\"in_buffs\":").append(fhs != null && fhs.hasIncomingBuffs() ? 1 : 0);

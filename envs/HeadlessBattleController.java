@@ -29,6 +29,7 @@ import com.tann.dice.gameplay.content.item.Item;
 import com.tann.dice.gameplay.content.item.ItemLib;
 import com.tann.dice.gameplay.context.DungeonContext;
 import com.tann.dice.gameplay.context.config.ContextConfig;
+import com.tann.dice.gameplay.context.config.event.EventGenerator;
 import com.tann.dice.gameplay.effect.eff.Eff;
 import com.tann.dice.gameplay.effect.eff.EffType;
 import com.tann.dice.gameplay.effect.eff.keyword.KUtils;
@@ -53,7 +54,11 @@ import com.tann.dice.gameplay.phase.levelEndPhase.rewardPhase.decisionPhase.choi
 import com.tann.dice.gameplay.phase.levelEndPhase.rewardPhase.decisionPhase.meta.TransformPhase;
 import com.tann.dice.gameplay.progress.MasterStats;
 import com.tann.dice.gameplay.save.settings.Settings;
+import com.tann.dice.gameplay.trigger.global.Global;
+import com.tann.dice.gameplay.trigger.global.container.GlobalContainerAddPhase;
 import com.tann.dice.gameplay.trigger.global.heroLevelupAffect.HeroGenType;
+import com.tann.dice.gameplay.trigger.global.phase.addPhase.GlobalAddPhaseBag;
+import com.tann.dice.gameplay.trigger.global.phase.addPhase.phaseGen.PhaseGeneratorTweakPick;
 import com.tann.dice.platform.control.Control;
 import com.tann.dice.platform.control.desktop.ItchControl;
 import com.tann.dice.screens.dungeon.TargetingManager;
@@ -263,6 +268,7 @@ public class HeadlessBattleController {
         this.runEnded = false;
         this.runVictory = false;
         ContextConfig cfg = Mode.CLASSIC.getConfigs().get(difficultyIdx);
+        disableTweakEvents();
         this.ctx = cfg.makeContext();
         startCurrentLevelBattle();
     }
@@ -272,6 +278,7 @@ public class HeadlessBattleController {
         this.runEnded = false;
         this.runVictory = false;
         ContextConfig cfg = Mode.CLASSIC.getConfigs().get(difficultyIdx);
+        disableTweakEvents();
         Party party = Party.generate(0, HeroGenType.Normal, layout, new ArrayList<>());
         this.ctx = cfg.makeContext(null, party);
         startCurrentLevelBattle();
@@ -779,6 +786,41 @@ public class HeadlessBattleController {
 
     private static final boolean SKIP_OPTIONAL_TWEAKS =
             !"0".equals(System.getenv("SND_SKIP_OPTIONAL_TWEAKS"));
+
+    private static void disableTweakEvents() {
+        if (!SKIP_OPTIONAL_TWEAKS) return;
+        try {
+            for (ContextConfig cfg : Mode.CLASSIC.getConfigs()) {
+                for (Global g : cfg.getModeGlobals()) {
+                    stripTweakEvents(g);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static void stripTweakEvents(Global g) throws Exception {
+        if (g instanceof GlobalContainerAddPhase) {
+            Field field = GlobalContainerAddPhase.class.getDeclaredField("addPhases");
+            field.setAccessible(true);
+            Object value = field.get(g);
+            if (value instanceof List) {
+                for (Object child : (List<?>) value) {
+                    if (child instanceof Global) {
+                        stripTweakEvents((Global) child);
+                    }
+                }
+            }
+        } else if (g instanceof GlobalAddPhaseBag) {
+            Field field = GlobalAddPhaseBag.class.getDeclaredField("adds");
+            field.setAccessible(true);
+            Object value = field.get(g);
+            if (value instanceof List) {
+                ((List<?>) value).removeIf(item -> item instanceof EventGenerator
+                        && ((EventGenerator) item).pg instanceof PhaseGeneratorTweakPick);
+            }
+        }
+    }
 
     private static boolean isOptionalTweakChoice(ChoicePhase cp) {
         List<Choosable> opts = cp.getOptions();

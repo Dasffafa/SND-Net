@@ -34,19 +34,37 @@ class SNDGymEnv:
         snd_game_dir: Path | str = DEFAULT_SND_DIR,
         difficulty: int = 2,
         java_bin: str = _default_java_bin(),
+        recycle_every_resets: int = 60,
+        recycle_every_steps: int = 20000,
     ) -> None:
         self.snd_net_dir = Path(snd_net_dir)
         self.snd_game_dir = Path(snd_game_dir)
         self.difficulty = difficulty
+        self.java_bin = java_bin
         self.build_dir = self.snd_net_dir / "build"
+        self.recycle_every_resets = int(recycle_every_resets)
+        self.recycle_every_steps = int(recycle_every_steps)
+        self._reset_count = 0
+        self._step_count = 0
+        self.proc: subprocess.Popen[str] | None = None
+        hello = self._start_proc()
+        self.meta: dict[str, int] = {
+            "num_eff_types": int(hello["num_eff_types"]),
+            "num_keywords": int(hello["num_keywords"]),
+            "num_hero_cols": int(hello["num_hero_cols"]),
+            "num_ent_sizes": int(hello["num_ent_sizes"]),
+        }
+        self.eff_names: list[str] = list(hello.get("eff_names", []))
 
+    def _start_proc(self) -> dict[str, Any]:
         # 启动 Java 无头服务端进程并完成枚举维度握手
         classpath = f"{self.build_dir}{os.pathsep}{self.snd_game_dir}"
         self.proc = subprocess.Popen(
             [
-                java_bin,
+                self.java_bin,
                 "-Xms128m",
                 f"-Xmx{JAVA_MAX_HEAP}",
+                "-XX:+ExitOnOutOfMemoryError",
                 "-XX:MaxMetaspaceSize=192m",
                 "-XX:ReservedCodeCacheSize=96m",
                 "-cp",
@@ -64,13 +82,9 @@ class SNDGymEnv:
         hello = self._rpc({"cmd": "hello"})
         if not hello.get("ok"):
             raise RuntimeError(f"HeadlessGymServer handshake failed: {hello}")
-        self.meta: dict[str, int] = {
-            "num_eff_types": int(hello["num_eff_types"]),
-            "num_keywords": int(hello["num_keywords"]),
-            "num_hero_cols": int(hello["num_hero_cols"]),
-            "num_ent_sizes": int(hello["num_ent_sizes"]),
-        }
-        self.eff_names: list[str] = list(hello.get("eff_names", []))
+        self._reset_count = 0
+        self._step_count = 0
+        return hello
 
     # 发送一条 JSON 指令并读取服务端返回的一行结果
     def _rpc(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -93,25 +107,72 @@ class SNDGymEnv:
                 f"(exit={self.proc.poll()}): {line!r}"
             ) from exc
 
-    # 重置到一局新的经典模式运行，返回初始局面观测
+    # 重置到一局新的经典模式运行，返回初始局面观测（周期性重启 JVM 防止长跑堆内存累积触发 OOM）
     def reset(self, seed: int | None = None, difficulty: int | None = None) -> dict[str, Any]:
+        self._reset_count += 1
+        need_recycle = (
+            (self.recycle_every_resets > 0 and self._reset_count >= self.recycle_every_resets)
+            or (self.recycle_every_steps > 0 and self._step_count >= self.recycle_every_steps)
+        )
+        if need_recycle:
+            self.close()
+            self._start_proc()
         req: dict[str, Any] = {
             "cmd": "reset",
             "difficulty": self.difficulty if difficulty is None else int(difficulty),
         }
         if seed is not None:
             req["seed"] = int(seed)
-        return self._rpc(req)
+        try:
+            return self._rpc(req)
+        except (EOFError, BrokenPipeError, OSError):
+            self.close()
+            self._start_proc()
+            return self._rpc(req)
+
+    # 从战前 SaveState 快照恢复，用于死局单次重试与中后期高危关卡混合训练
+    def reset_from_snapshot(self, snapshot: str, seed: int | None = None) -> dict[str, Any]:
+        self._reset_count += 1
+        need_recycle = (
+            (self.recycle_every_resets > 0 and self._reset_count >= self.recycle_every_resets)
+            or (self.recycle_every_steps > 0 and self._step_count >= self.recycle_every_steps)
+        )
+        if need_recycle:
+            self.close()
+            self._start_proc()
+        req: dict[str, Any] = {"cmd": "reset_snapshot", "snapshot": snapshot}
+        if seed is not None:
+            req["seed"] = int(seed)
+        try:
+            return self._rpc(req)
+        except (EOFError, BrokenPipeError, OSError):
+            self.close()
+            self._start_proc()
+            return self._rpc(req)
 
     # 执行掷骰阶段的锁骰/停骰决策
     def step_rolling(self, lock_mask: list[int], stop: int) -> tuple[dict[str, Any], float, bool, dict[str, Any]]:
-        resp = self._rpc({"cmd": "step", "kind": "ROLLING", "lock": lock_mask, "stop": int(stop)})
-        return resp["obs"], float(resp["reward"]), bool(resp["done"]), resp.get("info", {})
+        self._step_count += 1
+        try:
+            resp = self._rpc({"cmd": "step", "kind": "ROLLING", "lock": lock_mask, "stop": int(stop)})
+            return resp["obs"], float(resp["reward"]), bool(resp["done"]), resp.get("info", {})
+        except (EOFError, BrokenPipeError, OSError):
+            self.close()
+            self._start_proc()
+            obs = self._rpc({"cmd": "reset", "difficulty": self.difficulty})
+            return obs, 0.0, True, {"crashed": True}
 
     # 执行战斗出骰/施法或战后选人/选装/穿装动作
     def step_action(self, act_idx: int) -> tuple[dict[str, Any], float, bool, dict[str, Any]]:
-        resp = self._rpc({"cmd": "step", "kind": "ACTION", "act_idx": int(act_idx)})
-        return resp["obs"], float(resp["reward"]), bool(resp["done"]), resp.get("info", {})
+        self._step_count += 1
+        try:
+            resp = self._rpc({"cmd": "step", "kind": "ACTION", "act_idx": int(act_idx)})
+            return resp["obs"], float(resp["reward"]), bool(resp["done"]), resp.get("info", {})
+        except (EOFError, BrokenPipeError, OSError):
+            self.close()
+            self._start_proc()
+            obs = self._rpc({"cmd": "reset", "difficulty": self.difficulty})
+            return obs, 0.0, True, {"crashed": True}
 
     # 方案2：获取候选配装对应的开局观测列表，并应用价值头选出的最优配装
     def get_loadout_obs(self) -> list[dict[str, Any]]:
@@ -128,13 +189,20 @@ class SNDGymEnv:
         return str(self._rpc({"cmd": "loadout_summary"}).get("summary", ""))
 
     def close(self) -> None:
-        if self.proc.poll() is None:
+        if self.proc is not None and self.proc.poll() is None:
             try:
                 self._rpc({"cmd": "quit"})
             except Exception:
                 pass
-            self.proc.terminate()
-            self.proc.wait(timeout=3)
+            try:
+                self.proc.terminate()
+                self.proc.wait(timeout=3)
+            except Exception:
+                try:
+                    self.proc.kill()
+                except Exception:
+                    pass
+        self.proc = None
 
     def __del__(self) -> None:
         try:

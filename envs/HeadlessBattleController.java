@@ -22,6 +22,7 @@ import com.tann.dice.gameplay.content.ent.group.Party;
 import com.tann.dice.gameplay.content.ent.group.PartyLayoutType;
 import com.tann.dice.gameplay.content.ent.type.HeroType;
 import com.tann.dice.gameplay.content.ent.type.MonsterType;
+import com.tann.dice.gameplay.content.ent.type.lib.EntTypeUtils;
 import com.tann.dice.gameplay.content.ent.type.lib.HeroTypeLib;
 import com.tann.dice.gameplay.content.ent.type.lib.MonsterTypeLib;
 import com.tann.dice.gameplay.content.gen.pipe.PipeUtils;
@@ -31,7 +32,9 @@ import com.tann.dice.gameplay.context.DungeonContext;
 import com.tann.dice.gameplay.context.config.ContextConfig;
 import com.tann.dice.gameplay.effect.eff.Eff;
 import com.tann.dice.gameplay.effect.eff.EffType;
+import com.tann.dice.gameplay.effect.eff.TargetingType;
 import com.tann.dice.gameplay.effect.eff.keyword.KUtils;
+import com.tann.dice.gameplay.effect.eff.keyword.Keyword;
 import com.tann.dice.gameplay.effect.targetable.DieTargetable;
 import com.tann.dice.gameplay.effect.targetable.Targetable;
 import com.tann.dice.gameplay.effect.targetable.ability.Ability;
@@ -43,6 +46,7 @@ import com.tann.dice.gameplay.fightLog.EntSideState;
 import com.tann.dice.gameplay.fightLog.EntState;
 import com.tann.dice.gameplay.fightLog.FightLog;
 import com.tann.dice.gameplay.fightLog.Snapshot;
+import com.tann.dice.gameplay.fightLog.command.DieCommand;
 import com.tann.dice.gameplay.mode.Mode;
 import com.tann.dice.gameplay.modifier.Modifier;
 import com.tann.dice.gameplay.modifier.ModifierLib;
@@ -123,6 +127,7 @@ public class HeadlessBattleController {
     private FightLog fl;
     private int rerollsRemaining;
     private final List<Hero> usedHeroesThisTurn = new ArrayList<>();
+    private final List<String> lastCantripEvents = new ArrayList<>();
     private final List<ChoicePhase> pendingChoices = new ArrayList<>();
     private boolean runEnded = false;
     private boolean runVictory = false;
@@ -277,6 +282,16 @@ public class HeadlessBattleController {
         startCurrentLevelBattle();
     }
 
+    public void loadFromContext(DungeonContext loadedCtx) {
+        this.pendingChoices.clear();
+        this.usedHeroesThisTurn.clear();
+        this.lastCantripEvents.clear();
+        this.runEnded = false;
+        this.runVictory = false;
+        this.fl = null;
+        this.ctx = loadedCtx;
+    }
+
     public void startCurrentLevelBattle() {
         List<Hero> heroes = ctx.getParty().getHeroes();
         List<Monster> monsters = new ArrayList<>();
@@ -296,13 +311,84 @@ public class HeadlessBattleController {
         EntDie die = ent.getDie();
         die.setSide(sideIdx);
         die.setState(Die.DieState.Stopped);
+        triggerCantripIfApplicable(ent);
+        applyAutoLockIfNeeded(ent);
+    }
+
+    /**
+     * Mirrors Hero.stoppedGameplayImplications() + Hero.activateCantrip(FightLog)
+     * without depending on DungeonScreen.get() (which is null in headless mode).
+     */
+    private void triggerCantripIfApplicable(Ent ent) {
+        if (!(ent instanceof Hero) || isBattleOver()) return;
+        Snapshot present = getPresent();
+        EntState hs = present.getState(ent);
+        if (hs == null || hs.isDead()) return;
+
+        DieTargetable dt = ent.getDie().getTargetable();
+        if (dt == null) return;
+        Eff eff = dt.getDerivedEffects(present);
+        if (eff == null || !eff.hasKeyword(Keyword.戏法)) return;
+        if (eff.getType() == EffType.Resurrect) return;
+        if (eff.getType() == EffType.召唤
+                && EntTypeUtils.byName(eff.getSummonType()) instanceof HeroType) {
+            return;
+        }
+
+        boolean usable;
+        if (eff.getTargetingType() == TargetingType.Untargeted) {
+            usable = !eff.isUnusableBecauseNerfed() && eff.canBeUsedUntargeted(present);
+        } else {
+            usable = !TargetingManager.getValidTargets(present, dt, true).isEmpty();
+        }
+        usable |= (eff.getValue() > 0 && eff.getType() == EffType.魔力);
+        if (!usable) return;
+
+        DieCommand dc = new DieCommand(dt, null);
+        dc.setUsesDie(false);
+        if (eff.needsTarget()) {
+            List<Ent> targets = TargetingManager.getRecommendedTargets(present, dt, true);
+            if (targets.isEmpty()) {
+                targets = TargetingManager.getValidTargets(present, dt, true);
+            }
+            if (targets.isEmpty()) return;
+            dc.target = targets.get(rng.nextInt(targets.size()));
+        } else if (!eff.canBeUsedUntargeted(present)) {
+            return;
+        }
+        fl.addCommand(dc, false);
+        fl.instantCatchup();
+        String effDesc = eff.describe();
+        if (effDesc == null || effDesc.isEmpty()) {
+            effDesc = eff.getType() + "(" + eff.getValue() + ")";
+        }
+        String msg = ent.getName(true) + ": " + effDesc
+                + (dc.target != null ? " -> " + dc.target.getName(true) : "");
+        lastCantripEvents.add(msg);
+    }
+
+    private void applyAutoLockIfNeeded(Ent ent) {
+        if (!(ent instanceof Hero)) return;
+        Snapshot present = getPresent();
+        EntState hs = present.getState(ent);
+        if (hs == null || hs.isDead()) return;
+        Eff eff = hs.getCurrentSideState() != null ? hs.getCurrentSideState().getCalculatedEffect() : null;
+        if (hs.isAutoLock() || (hs.isAutoLockLite() && eff != null && eff.getType() == EffType.空白 && !present.hasAnyLockRestrictions())) {
+            ent.getDie().setState(Die.DieState.Locked);
+        }
+    }
+
+    public List<String> getLastCantripEvents() {
+        return lastCantripEvents;
     }
 
     public void beginTurn() {
         usedHeroesThisTurn.clear();
-        rerollsRemaining = 2;
+        lastCantripEvents.clear();
 
         Snapshot present = getPresent();
+        int r = present.getRolls();
+        rerollsRemaining = (present.getTurn() <= 1 && r <= 0) ? present.getMaxRolls() : Math.max(0, r);
         // 1. Roll monsters & enqueue their intents
         for (EntState ms : present.getAliveMonsterStates()) {
             Ent m = ms.getEnt();
@@ -326,14 +412,17 @@ public class HeadlessBattleController {
     public boolean rerollHeroes(boolean[] lockMask) {
         if (rerollsRemaining <= 0) return false;
         rerollsRemaining--;
-        List<EntState> heroes = getPresent().getAliveHeroStates();
+        lastCantripEvents.clear();
+        List<EntState> heroes = getPresent().getStates(true, null);
         for (int i = 0; i < heroes.size(); i++) {
-            boolean locked = lockMask != null && i < lockMask.length && lockMask[i];
-            EntDie die = heroes.get(i).getEnt().getDie();
+            EntState hs = heroes.get(i);
+            if (hs.isDead()) continue;
+            boolean locked = (lockMask != null && i < lockMask.length && lockMask[i]) || hs.isAutoLock();
+            EntDie die = hs.getEnt().getDie();
             if (locked) {
                 die.setState(Die.DieState.Locked);
             } else {
-                instantSetSide(heroes.get(i).getEnt(), rng.nextInt(6));
+                instantSetSide(hs.getEnt(), rng.nextInt(6));
             }
         }
         return true;
@@ -343,10 +432,10 @@ public class HeadlessBattleController {
         List<LegalAction> actions = new ArrayList<>();
         Snapshot present = getPresent();
 
-        // Hero die actions
+        // Hero die actions (use Snapshot hs.isUsed() so Recharge/Resurrect/Tactic stay accurate)
         for (EntState hs : present.getAliveHeroStates()) {
             Hero h = (Hero) hs.getEnt();
-            if (usedHeroesThisTurn.contains(h)) continue;
+            if (hs.isUsed()) continue;
             DieTargetable dt = h.getDie().getTargetable();
             if (dt == null || !dt.isUsable(present)) continue;
             Eff eff = dt.getDerivedEffects(present);
@@ -354,7 +443,8 @@ public class HeadlessBattleController {
             if (!eff.needsTarget()) {
                 actions.add(new LegalAction(LegalAction.Kind.USE_DIE, dt, null));
             } else {
-                List<Ent> targets = TargetingManager.getValidTargets(present, dt, true);
+                List<Ent> targets = new java.util.ArrayList<>(new java.util.LinkedHashSet<>(
+                        TargetingManager.getValidTargets(present, dt, true)));
                 for (Ent tgt : targets) {
                     actions.add(new LegalAction(LegalAction.Kind.USE_DIE, dt, tgt));
                 }
@@ -374,7 +464,8 @@ public class HeadlessBattleController {
             if (!eff.needsTarget()) {
                 actions.add(new LegalAction(LegalAction.Kind.CAST_ABILITY, ab, null));
             } else {
-                List<Ent> targets = TargetingManager.getValidTargets(present, ab, true);
+                List<Ent> targets = new java.util.ArrayList<>(new java.util.LinkedHashSet<>(
+                        TargetingManager.getValidTargets(present, ab, true)));
                 for (Ent tgt : targets) {
                     actions.add(new LegalAction(LegalAction.Kind.CAST_ABILITY, ab, tgt));
                 }
@@ -465,7 +556,9 @@ public class HeadlessBattleController {
     }
 
     public boolean isHeroUsedThisTurn(Hero h) {
-        return usedHeroesThisTurn.contains(h);
+        Snapshot present = getPresent();
+        EntState hs = present != null ? present.getState(h) : null;
+        return hs != null ? hs.isUsed() : usedHeroesThisTurn.contains(h);
     }
 
     // --- Modifier space (reserved for Unfair/Cursed stages; empty in Stage 1 Normal mode) ---
@@ -561,7 +654,7 @@ public class HeadlessBattleController {
 
         // Greedy assignment: repeatedly pick the (item, hero, slot) with maximum positive delta
         for (int iter = 0; iter < 32; iter++) {
-            List<Item> bag = new ArrayList<>(ctx.getParty().getItems());
+            List<Item> bag = new ArrayList<>(ctx.getParty().getItems(false));
             if (bag.isEmpty()) break;
 
             Item bestItem = null;
@@ -633,7 +726,7 @@ public class HeadlessBattleController {
         for (Hero h : heroes) {
             hItems.add(new ArrayList<>(h.getItems()));
         }
-        List<Item> bag = new ArrayList<>(ctx.getParty().getItems());
+        List<Item> bag = new ArrayList<>(ctx.getParty().getItems(false));
         return new LoadoutSnapshot(hItems, bag);
     }
 

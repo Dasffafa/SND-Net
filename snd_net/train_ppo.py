@@ -17,9 +17,13 @@ from torch.distributions import Bernoulli, Categorical
 
 from snd_net.env import SNDGymEnv
 from snd_net.eval_replay import (
+    MACRO_PHASES,
+    OPTION_PHASES,
     clean_tag,
+    format_option_step_text,
     describe_action_from_obs,
     format_eff_short,
+    format_rolling_step_text,
     format_trace_step,
     generate_replay_from_model,
     save_recorded_trace,
@@ -44,6 +48,7 @@ class StepRecord:
     episode_id: int
     battle_id: int
     level: int
+    is_macro: bool = False
     # 辅助监督目标（仅在对应局/战斗在当前 rollout 内结束时有效）
     has_ep_target: bool = False
     target_win: float = 0.0
@@ -134,6 +139,19 @@ def find_latest_checkpoint(save_dir: Path | str) -> Path | None:
 
 # 主训练循环：多环境并行采样 -> GAE 与辅助目标回填 -> PPO + Aux 反向传播更新
 def run_training(args: argparse.Namespace) -> None:
+    if getattr(args, "fresh", False):
+        rm_ckpts = 0
+        if args.save_dir and Path(args.save_dir).is_dir():
+            for p in Path(args.save_dir).glob("*.pt"):
+                p.unlink(missing_ok=True)
+                rm_ckpts += 1
+        rm_replays = 0
+        if args.replay_dir and Path(args.replay_dir).is_dir():
+            for p in Path(args.replay_dir).glob("*.md"):
+                p.unlink(missing_ok=True)
+                rm_replays += 1
+        print(f"[SND-Net] --fresh: removed {rm_ckpts} checkpoint(s) from {args.save_dir}, {rm_replays} replay(s) from {args.replay_dir}")
+
     device = torch.device("cuda" if (torch.cuda.is_available() and not args.cpu) else "cpu")
     n_envs = max(1, int(args.num_envs))
     envs = [SNDGymEnv(difficulty=args.difficulty) for _ in range(n_envs)]
@@ -144,21 +162,35 @@ def run_training(args: argparse.Namespace) -> None:
     start_update = 1
     resume_path: Path | None = None
     explicit_resume = False
-    if args.resume:
-        resume_arg = args.resume.strip()
-        if resume_arg.lower() in ("auto", "latest"):
+    if not getattr(args, "fresh", False):
+        if args.resume:
+            resume_arg = args.resume.strip()
+            if resume_arg.lower() in ("auto", "latest"):
+                resume_path = find_latest_checkpoint(args.save_dir)
+            else:
+                explicit_resume = True
+                candidate = Path(resume_arg)
+                resume_path = find_latest_checkpoint(candidate) if candidate.is_dir() else candidate
+        elif args.auto_resume:
             resume_path = find_latest_checkpoint(args.save_dir)
-        else:
-            explicit_resume = True
-            candidate = Path(resume_arg)
-            resume_path = find_latest_checkpoint(candidate) if candidate.is_dir() else candidate
-    elif args.auto_resume:
-        resume_path = find_latest_checkpoint(args.save_dir)
 
     if resume_path is not None and resume_path.exists():
         ckpt = torch.load(resume_path, map_location=device, weights_only=True)
-        model.load_state_dict(ckpt["model"])
-        if "optimizer" in ckpt:
+        state_dict = ckpt["model"]
+        expanded_proj = False
+        if "global_proj.weight" in state_dict:
+            w_old = state_dict["global_proj.weight"]
+            w_cur = model.global_proj.weight
+            if w_old.shape[0] == w_cur.shape[0] and w_old.shape[1] < w_cur.shape[1]:
+                padded = torch.zeros_like(w_cur)
+                padded[:, : w_old.shape[1]] = w_old.to(padded.device)
+                state_dict = dict(state_dict)
+                state_dict["global_proj.weight"] = padded
+                expanded_proj = True
+        missing, unexpected = model.load_state_dict(state_dict, strict=False)
+        if expanded_proj or missing or unexpected:
+            print(f"[SND-Net] Partial checkpoint load (missing={len(missing)}, unexpected={len(unexpected)}); optimizer state reset.")
+        elif "optimizer" in ckpt:
             optimizer.load_state_dict(ckpt["optimizer"])
         start_update = int(ckpt.get("update", 0)) + 1
         print(f"[SND-Net] Resumed from {resume_path} (next update={start_update})")
@@ -205,6 +237,10 @@ def run_training(args: argparse.Namespace) -> None:
 
     ep_seeds = [args.seed + i * 9973 for i in range(n_envs)]
     obs_raw_list = [env.reset(seed=ep_seeds[i]) for i, env in enumerate(envs)]
+    failure_pool: list[tuple[int, str]] = []
+    ep_is_retry = [False] * n_envs
+    ep_is_snapshot = [False] * n_envs
+    retry_rng = np.random.default_rng(args.seed + 7919)
     ep_ids = [i * 100000 for i in range(n_envs)]
     battle_ids = [i * 1000000 for i in range(n_envs)]
     ep_returns = [0.0 for _ in range(n_envs)]
@@ -228,6 +264,7 @@ def run_training(args: argparse.Namespace) -> None:
 
     for update in range(start_update, args.updates + 1):
         prev_max_lvl = max_level_seen
+        record_updated = False
         t0 = time.time()
         per_env_records: list[list[StepRecord]] = [[] for _ in range(n_envs)]
         completed_ep_rets: list[float] = []
@@ -245,7 +282,11 @@ def run_training(args: argparse.Namespace) -> None:
             label_futs = {}
             for e_i in range(n_envs):
                 pc = phases[e_i]
-                if pc in ("PARTY_SELECT", "LEVEL_END_HERO", "LEVEL_END_ITEM") or (
+                need_entity_refresh = (
+                    len(obs_raw_list[e_i].get("monsters", [])) > len(ep_cached_labels[e_i].get("monster_names", []))
+                    or len(obs_raw_list[e_i].get("heroes", [])) > len(ep_cached_labels[e_i].get("hero_names", []))
+                )
+                if pc in MACRO_PHASES or need_entity_refresh or (
                     pc in ("ROLLING", "TARGETING") and ep_trace_phase[e_i] not in ("ROLLING", "TARGETING")
                 ):
                     label_futs[e_i] = executor.submit(envs[e_i].get_trace_labels)
@@ -282,14 +323,20 @@ def run_training(args: argparse.Namespace) -> None:
                         ls_t = torch.from_numpy(lock_sample).float().to(device)
                         lp += float((lock_dist.log_prob(ls_t) * alive_t).sum().item())
                     act_idx = 0
+                    roll_probs: tuple[float, list[float]] | None = (
+                        float(stop_dist.probs.item()),
+                        lock_dist.probs[: len(alive)].cpu().numpy().tolist(),
+                    )
                 else:
                     dist = Categorical(logits=out["act_logits"][e_i])
                     act_idx = int(dist.sample().item())
                     lp = float(dist.log_prob(torch.tensor(act_idx, device=device)).item())
                     stop_act = 0
                     lock_sample = np.zeros(len(enc.hero_alive_mask), dtype=np.int64)
+                    roll_probs = None
 
-                decisions.append((enc, is_roll, val, pwin, lvl, phase_cur, act_idx, stop_act, lock_sample, lp))
+                opt_probs = F.softmax(out["act_logits"][e_i], dim=-1).cpu().numpy() if phase_cur in OPTION_PHASES else None
+                decisions.append((enc, is_roll, val, pwin, lvl, phase_cur, act_idx, stop_act, lock_sample, lp, opt_probs, roll_probs))
 
             # 2) 各环境阻塞式 IPC 并行执行（读管道时释放 GIL）
             futures = []
@@ -346,34 +393,32 @@ def run_training(args: argparse.Namespace) -> None:
 
             # 4) 主线程统一回填 trace/记录/计数与辅助监督目标
             for e_i, d in enumerate(decisions):
-                enc, is_roll, val, pwin, lvl, phase_cur, act_idx, stop_act, lock_sample, lp = d
+                enc, is_roll, val, pwin, lvl, phase_cur, act_idx, stop_act, lock_sample, lp, opt_probs, roll_probs = d
                 next_raw, reward, done, info = step_results[e_i]
                 if e_i in selected_loadouts:
                     next_raw = selected_loadouts[e_i]
 
                 if is_roll:
-                    alive = enc.hero_alive_mask
-                    h_names = ep_cached_labels[e_i].get("hero_names", [])
-                    heroes_cur = obs_raw_list[e_i].get("heroes", [])
-                    if stop_act:
-                        locked_names = [clean_tag(h_names[hi]) for hi, hh in enumerate(heroes_cur) if hh.get("locked") and hi < len(h_names)]
-                        act_text = f"停止重掷 ({'已锁: ' + ', '.join(locked_names) if locked_names else '当前无锁骰'})"
-                    else:
-                        parts = []
-                        for hi in range(len(lock_sample)):
-                            if not alive[hi]:
-                                continue
-                            hn = clean_tag(h_names[hi]) if hi < len(h_names) else f"Hero#{hi}"
-                            up_i = int(heroes_cur[hi].get("up_idx", 0))
-                            sides = heroes_cur[hi].get("sides", [])
-                            sd = heroes_cur[hi].get("up_desc") or (
-                                format_eff_short(sides[up_i], eff_names) if 0 <= up_i < len(sides) else "?"
-                            )
-                            sd = clean_tag(sd)
-                            parts.append(f"{hn}:{'锁' if lock_sample[hi] else '重掷'}({sd})")
-                        act_text = f"重掷 [{', '.join(parts)}]"
+                    sp, lps = roll_probs if roll_probs is not None else (None, None)
+                    act_text = format_rolling_step_text(
+                        obs_before=obs_raw_list[e_i],
+                        obs_after=next_raw,
+                        labels=ep_cached_labels[e_i],
+                        eff_names=eff_names,
+                        lock_mask=lock_sample.tolist(),
+                        stop_act=stop_act,
+                        alive_mask=list(enc.hero_alive_mask),
+                        stop_prob=sp,
+                        lock_probs=lps,
+                    )
                 else:
-                    act_text = describe_action_from_obs(obs_raw_list[e_i], ep_cached_labels[e_i], eff_names, act_idx)
+                    if phase_cur in OPTION_PHASES:
+                        act_text = format_option_step_text(obs_raw_list[e_i], ep_cached_labels[e_i], act_idx, probs=opt_probs)
+                    else:
+                        act_text = describe_action_from_obs(obs_raw_list[e_i], ep_cached_labels[e_i], eff_names, act_idx)
+                    if info.get("equip_done"):
+                        eq_sum = envs[e_i].get_loadout_summary()
+                        act_text += f"\n    └─ 全队最终配装: {eq_sum or '无'}"
                     if e_i in selected_loadout_idx:
                         summary = loadout_summaries.get(e_i, "")
                         act_text += f" | 方案2选用配装#{selected_loadout_idx[e_i]}" + (f" ({summary})" if summary else "")
@@ -391,12 +436,14 @@ def run_training(args: argparse.Namespace) -> None:
                 if done:
                     end_tag = "胜利通关!" if info.get("victory") else f"止步第 {fin_lvl} 关"
                     ep_trace_lines[e_i].append(f"\n==================== 对局结束: {end_tag} | 总步数={ep_trace_step[e_i]} | 累计奖励={ep_returns[e_i]:+.4f} ====================")
-                if fin_lvl > max_level_seen:
-                    max_level_seen = fin_lvl
-                    best_ep_id = ep_ids[e_i]
-                    best_ep_trace = list(ep_trace_lines[e_i])
-                elif ep_ids[e_i] == best_ep_id:
-                    best_ep_trace = list(ep_trace_lines[e_i])
+                if not ep_is_snapshot[e_i]:
+                    if fin_lvl > max_level_seen:
+                        max_level_seen = fin_lvl
+                        record_updated = True
+                        best_ep_id = ep_ids[e_i]
+                        best_ep_trace = list(ep_trace_lines[e_i])
+                    elif ep_ids[e_i] == best_ep_id:
+                        best_ep_trace = list(ep_trace_lines[e_i])
 
                 rec = StepRecord(
                     obs=enc,
@@ -412,6 +459,7 @@ def run_training(args: argparse.Namespace) -> None:
                     episode_id=ep_ids[e_i],
                     battle_id=battle_ids[e_i],
                     level=lvl,
+                    is_macro=(phase_cur in MACRO_PHASES),
                 )
                 per_env_records[e_i].append(rec)
 
@@ -434,6 +482,26 @@ def run_training(args: argparse.Namespace) -> None:
                     else:
                         ep_losses += 1
                     completed_ep_rets.append(ep_returns[e_i])
+                    total_eps = ep_wins + ep_losses
+                    if args.replay_dir and fin_lvl >= 20 and ep_trace_lines[e_i]:
+                        res_tag = "win" if won else "loss"
+                        l20_tag = f"lvl20_{res_tag}_ep{total_eps}_u{update}"
+                        l20_path = Path(args.replay_dir) / f"{l20_tag}.md"
+                        save_recorded_trace(
+                            trace_lines=list(ep_trace_lines[e_i]),
+                            out_path=l20_path,
+                            header_title=f"SND-Net 第20关复盘 ({'胜利通关' if won else '止步20关'}, 第 {total_eps} 局, u{update})",
+                        )
+                        print(f"  -> [Level 20 Replay saved] {l20_path}")
+                    elif args.replay_dir and total_eps % 100 == 0 and ep_trace_lines[e_i]:
+                        ep_tag = f"ep{total_eps}_lvl{fin_lvl}_u{update}"
+                        ep_path = Path(args.replay_dir) / f"{ep_tag}.md"
+                        save_recorded_trace(
+                            trace_lines=list(ep_trace_lines[e_i]),
+                            out_path=ep_path,
+                            header_title=f"SND-Net 每100局精确复盘 (第 {total_eps} 局, lvl={fin_lvl}, u{update})",
+                        )
+                        print(f"  -> [Episode Replay saved] {ep_path}")
                     ep_returns[e_i] = 0.0
 
                     cur_ep = ep_ids[e_i]
@@ -451,7 +519,52 @@ def run_training(args: argparse.Namespace) -> None:
                     ep_trace_phase[e_i] = ""
                     ep_trace_step[e_i] = 0
                     ep_seeds[e_i] = args.seed + ep_ids[e_i] * 131 + e_i
-                    obs_raw_list[e_i] = envs[e_i].reset(seed=ep_seeds[e_i])
+
+                    pre_snap = info.get("pre_battle_snapshot", "")
+                    if (not won) and pre_snap and fin_lvl >= args.snapshot_min_level and args.snapshot_pool_size > 0:
+                        if len(failure_pool) >= args.snapshot_pool_size:
+                            failure_pool.pop(0)
+                        failure_pool.append((fin_lvl, pre_snap))
+
+                    do_retry = (
+                        (not won)
+                        and bool(pre_snap)
+                        and (not ep_is_retry[e_i])
+                        and (args.retry_on_death_prob > 0.0)
+                        and (float(retry_rng.random()) < args.retry_on_death_prob)
+                    )
+                    do_pool = (
+                        (not do_retry)
+                        and bool(failure_pool)
+                        and (args.snapshot_mix_prob > 0.0)
+                        and (float(retry_rng.random()) < args.snapshot_mix_prob)
+                    )
+                    if do_retry:
+                        try:
+                            obs_raw_list[e_i] = envs[e_i].reset_from_snapshot(pre_snap, seed=ep_seeds[e_i])
+                            ep_is_retry[e_i] = True
+                            ep_is_snapshot[e_i] = True
+                        except Exception:
+                            ep_is_retry[e_i] = False
+                            ep_is_snapshot[e_i] = False
+                            obs_raw_list[e_i] = envs[e_i].reset(seed=ep_seeds[e_i])
+                    elif do_pool:
+                        k_cands = min(3, len(failure_pool))
+                        cand_idx = retry_rng.integers(0, len(failure_pool), size=k_cands)
+                        best_ci = max(cand_idx, key=lambda idx: failure_pool[int(idx)][0])
+                        _snap_lvl, snap_str = failure_pool[int(best_ci)]
+                        try:
+                            obs_raw_list[e_i] = envs[e_i].reset_from_snapshot(snap_str, seed=ep_seeds[e_i])
+                            ep_is_retry[e_i] = False
+                            ep_is_snapshot[e_i] = True
+                        except Exception:
+                            ep_is_retry[e_i] = False
+                            ep_is_snapshot[e_i] = False
+                            obs_raw_list[e_i] = envs[e_i].reset(seed=ep_seeds[e_i])
+                    else:
+                        ep_is_retry[e_i] = False
+                        ep_is_snapshot[e_i] = False
+                        obs_raw_list[e_i] = envs[e_i].reset(seed=ep_seeds[e_i])
                 else:
                     obs_raw_list[e_i] = next_raw
 
@@ -475,7 +588,17 @@ def run_training(args: argparse.Namespace) -> None:
 
         adv = np.concatenate(adv_list)
         returns = np.concatenate(ret_list)
-        adv_norm = (adv - adv.mean()) / (adv.std() + 1e-8)
+        is_macro_all = np.array([r.is_macro for r in records], dtype=bool)
+        adv_norm = np.zeros_like(adv)
+        micro_m = ~is_macro_all
+        if micro_m.sum() >= 2:
+            adv_norm[micro_m] = (adv[micro_m] - adv[micro_m].mean()) / (adv[micro_m].std() + 1e-8)
+        elif micro_m.any():
+            adv_norm[micro_m] = adv[micro_m]
+        if is_macro_all.sum() >= 2:
+            adv_norm[is_macro_all] = (adv[is_macro_all] - adv[is_macro_all].mean()) / (adv[is_macro_all].std() + 1e-8)
+        elif is_macro_all.any():
+            adv_norm[is_macro_all] = adv[is_macro_all]
 
         # 阶段二：PPO-Clip + 价值损失 + 辅助监督头损失 + 熵正则
         model.train()
@@ -514,7 +637,9 @@ def run_training(args: argparse.Namespace) -> None:
                 surr2 = torch.clamp(ratio, 1.0 - args.clip, 1.0 + args.clip) * adv_t
                 pi_loss = -torch.min(surr1, surr2).mean()
                 v_loss = 0.5 * F.mse_loss(out["value"], ret_t)
-                ent_loss = -ent.mean()
+                is_macro_t = torch.tensor([records[i].is_macro for i in mb_idx], dtype=torch.bool, device=device)
+                ent_w = torch.where(is_macro_t, torch.full_like(ent, args.macro_ent_coef), torch.full_like(ent, args.ent_coef))
+                weighted_ent_loss = -(ent * ent_w).mean()
 
                 # 辅助监督头损失（pwin_logit, levels_left, non_perma_death）
                 aux_loss = torch.zeros((), device=device)
@@ -530,7 +655,7 @@ def run_training(args: argparse.Namespace) -> None:
                     tgt_npd = torch.tensor([records[i].target_npd for i in mb_idx], dtype=torch.float32, device=device)
                     aux_loss = aux_loss + 0.1 * F.mse_loss(out["non_perma_death"][b_mask], tgt_npd[b_mask])
 
-                loss = pi_loss + 0.5 * v_loss + args.ent_coef * ent_loss + aux_loss
+                loss = pi_loss + 0.5 * v_loss + weighted_ent_loss + aux_loss
                 optimizer.zero_grad()
                 loss.backward()
                 nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -553,7 +678,7 @@ def run_training(args: argparse.Namespace) -> None:
         )
         is_ckpt = bool(args.save_dir and (update % args.save_every == 0 or update == args.updates))
         is_periodic_replay = bool(args.replay_every > 0 and update % args.replay_every == 0)
-        broke_record = max_level_seen > prev_max_lvl
+        broke_record = record_updated
         replay_path: Path | None = None
         if is_ckpt:
             ckpt_path = Path(args.save_dir) / f"snd_net_u{update}.pt"
@@ -564,12 +689,12 @@ def run_training(args: argparse.Namespace) -> None:
             save_recorded_trace(
                 trace_lines=best_ep_trace,
                 out_path=record_path,
-                header_title=f"SND-Net 破纪录精确复盘 ({tag}, max_lvl={max_level_seen})",
+                header_title=f"SND-Net 最高/齐平纪录精确复盘 ({tag}, max_lvl={max_level_seen})",
             )
             print(f"  -> [Record Replay saved] {record_path}")
-        # 每 replay_every 次 update（或保存 checkpoint 时）生成一次评估复盘
-        if is_periodic_replay or is_ckpt:
-            tag = f"epoch_u{update}" if is_periodic_replay else f"ckpt_u{update}"
+        # 每 replay_every 次 update 生成一次评估复盘
+        if is_periodic_replay:
+            tag = f"epoch_u{update}"
             replay_path = Path(args.replay_dir) / f"{tag}.md"
             generate_replay_from_model(
                 model=model,
@@ -625,12 +750,13 @@ def main() -> None:
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--clip", type=float, default=0.2)
     p.add_argument("--ent-coef", type=float, default=0.01)
+    p.add_argument("--macro-ent-coef", type=float, default=0.03, help="战外选人/选装/配装步的独立熵系数")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--cpu", action="store_true")
     p.add_argument("--save-dir", type=str, default="checkpoints")
     p.add_argument("--save-every", type=int, default=500)
     p.add_argument("--replay-dir", type=str, default="replays")
-    p.add_argument("--replay-every", type=int, default=50, help="每 N 次 update 生成一次评估 replay（<=0 关闭）")
+    p.add_argument("--replay-every", type=int, default=100, help="每 N 次 update 生成一次评估 replay（<=0 关闭）")
     p.add_argument("--log-dir", type=str, default="logs", help="结构化训练日志目录")
     p.add_argument("--log-every", type=int, default=1, help="每 N 次 update 写一条 JSONL 日志（默认每次）")
     p.add_argument("--resume", type=str, default="", help="checkpoint 路径、目录，或 auto/latest")
@@ -640,6 +766,15 @@ def main() -> None:
         default=True,
         help="未指定 --resume 时自动从 save-dir 的 update 最大 checkpoint 续训",
     )
+    p.add_argument(
+        "--fresh",
+        action="store_true",
+        help="丢弃 save-dir 中的旧权重(.pt)和 replay-dir 中的旧战报(.md)，从头开始训练",
+    )
+    p.add_argument("--retry-on-death-prob", type=float, default=0.5, help="战败后以该概率从本关战前快照原地重试 1 次（0 关闭）")
+    p.add_argument("--snapshot-mix-prob", type=float, default=0.3, help="普通重置时从高危关卡快照池采样的概率（0 关闭）")
+    p.add_argument("--snapshot-pool-size", type=int, default=256, help="高危战前快照池最大容量")
+    p.add_argument("--snapshot-min-level", type=int, default=5, help="进入长期高危快照池的最低关卡")
     args = p.parse_args()
     run_training(args)
 

@@ -636,6 +636,9 @@ def run_training(args: argparse.Namespace) -> None:
                 surr1 = ratio * adv_t
                 surr2 = torch.clamp(ratio, 1.0 - args.clip, 1.0 + args.clip) * adv_t
                 pi_loss = -torch.min(surr1, surr2).mean()
+                    # 每个有效锁骰决策与停骰、普通动作一起归一化一次。
+                    pi_loss_sum -= (lock_surr * roll_valid).sum()
+                    pi_factor_count += roll_valid.sum()
                 v_loss = 0.5 * F.mse_loss(out["value"], ret_t)
                 is_macro_t = torch.tensor([records[i].is_macro for i in mb_idx], dtype=torch.bool, device=device)
                 ent_w = torch.where(is_macro_t, torch.full_like(ent, args.macro_ent_coef), torch.full_like(ent, args.ent_coef))

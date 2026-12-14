@@ -70,6 +70,7 @@ class EncodedObs:
     hero_sides_tgt: np.ndarray  # [T, 6]
     hero_sides_orig_t: np.ndarray  # [T, 6]
     hero_sides_orig_v: np.ndarray  # [T, 6]
+    hero_sides_base_val: np.ndarray  # [T, 6]
     hero_sides_kw: np.ndarray   # [T, 6, MAX_KW]
     hero_sides_kw_mask: np.ndarray  # [T, 6, MAX_KW] bool
     hero_traits: np.ndarray     # [T, MAX_TRAITS]
@@ -147,6 +148,7 @@ class EncodedObs:
     # Action rows (for TARGETING / LEVEL_END / EQUIP_ITEM)
     act_kind: np.ndarray        # [A]
     act_src_tok: np.ndarray     # [A]
+    act_src_is_hero: np.ndarray  # [A] bool (True for USE_DIE hero die actions)
     act_tgt_tok: np.ndarray     # [A]
     act_tgt_toks: np.ndarray    # [A, MAX_ACT_TGTS] all hit entity token indices (cleave/all/group/single)
     act_prior: np.ndarray       # [A]
@@ -251,6 +253,7 @@ def encode_obs(obs: dict[str, Any]) -> EncodedObs:
     hero_sides_tgt = np.zeros((T, MAX_SIDES), dtype=np.int64)
     hero_sides_orig_t = np.zeros((T, MAX_SIDES), dtype=np.int64)
     hero_sides_orig_v = np.zeros((T, MAX_SIDES), dtype=np.float32)
+    hero_sides_base_val = np.zeros((T, MAX_SIDES), dtype=np.float32)
     hero_sides_kw = np.zeros((T, MAX_SIDES, MAX_KW), dtype=np.int64)
     hero_sides_kw_mask = np.zeros((T, MAX_SIDES, MAX_KW), dtype=bool)
     hero_traits = np.zeros((T, MAX_TRAITS), dtype=np.int64)
@@ -307,6 +310,7 @@ def encode_obs(obs: dict[str, Any]) -> EncodedObs:
             ov = float(s.get("orig_v", 0))
             hero_sides_orig_t[ti, s_i] = (ot + 1) if ot > 0 or ov != 0 else 0
             hero_sides_orig_v[ti, s_i] = norm_lin(ov, 10.0, -30.0, 30.0)
+            hero_sides_base_val[ti, s_i] = float(np.clip(float(s.get("val", 0.0)), -3.0, 5.0))
         _fill_traits(h.get("traits", []), hero_traits[ti], hero_trait_vals[ti], hero_trait_mask[ti])
 
     # 3. 编码所有敌人（免疫/锁血/召唤预览 + 当前意图 + 多目标受击英雄指针）
@@ -496,6 +500,7 @@ def encode_obs(obs: dict[str, Any]) -> EncodedObs:
     n_act = max(1, len(actions))
     act_kind = np.zeros(n_act, dtype=np.int64)
     act_src_tok = np.zeros(n_act, dtype=np.int64)
+    act_src_is_hero = np.zeros(n_act, dtype=bool)
     act_tgt_tok = np.zeros(n_act, dtype=np.int64)
     act_tgt_toks = np.zeros((n_act, MAX_ACT_TGTS), dtype=np.int64)
     act_prior = np.zeros(n_act, dtype=np.float32)
@@ -510,6 +515,7 @@ def encode_obs(obs: dict[str, Any]) -> EncodedObs:
         si = int(act["src_idx"])
         if st == 1:
             act_src_tok[i] = h_offset + si
+            act_src_is_hero[i] = True
         elif st == 2:
             act_src_tok[i] = a_offset + si
         elif st == 3:
@@ -558,6 +564,7 @@ def encode_obs(obs: dict[str, Any]) -> EncodedObs:
         hero_sides_tgt=hero_sides_tgt,
         hero_sides_orig_t=hero_sides_orig_t,
         hero_sides_orig_v=hero_sides_orig_v,
+        hero_sides_base_val=hero_sides_base_val,
         hero_sides_kw=hero_sides_kw,
         hero_sides_kw_mask=hero_sides_kw_mask,
         hero_traits=hero_traits,
@@ -630,6 +637,7 @@ def encode_obs(obs: dict[str, Any]) -> EncodedObs:
         opt_ab_cost=opt_ab_cost,
         act_kind=act_kind,
         act_src_tok=act_src_tok,
+        act_src_is_hero=act_src_is_hero,
         act_tgt_tok=act_tgt_tok,
         act_tgt_toks=act_tgt_toks,
         act_prior=act_prior,
@@ -678,6 +686,7 @@ def collate_obs(batch: list[EncodedObs], device: torch.device) -> dict[str, torc
         "hero_sides_tgt": pad_tok([o.hero_sides_tgt for o in batch], np.int64),
         "hero_sides_orig_t": pad_tok([o.hero_sides_orig_t for o in batch], np.int64),
         "hero_sides_orig_v": pad_tok([o.hero_sides_orig_v for o in batch], np.float32),
+        "hero_sides_base_val": pad_tok([o.hero_sides_base_val for o in batch], np.float32),
         "hero_sides_kw": pad_tok([o.hero_sides_kw for o in batch], np.int64),
         "hero_sides_kw_mask": pad_tok([o.hero_sides_kw_mask for o in batch], bool),
         "hero_traits": pad_tok([o.hero_traits for o in batch], np.int64),
@@ -750,6 +759,7 @@ def collate_obs(batch: list[EncodedObs], device: torch.device) -> dict[str, torc
         "opt_ab_cost": pad_tok([o.opt_ab_cost for o in batch], np.float32),
         "act_kind": pad_1d([o.act_kind for o in batch], max_A, np.int64),
         "act_src_tok": pad_1d([o.act_src_tok for o in batch], max_A, np.int64),
+        "act_src_is_hero": pad_1d([o.act_src_is_hero for o in batch], max_A, bool),
         "act_tgt_tok": pad_1d([o.act_tgt_tok for o in batch], max_A, np.int64),
         "act_tgt_toks": pad_1d([o.act_tgt_toks for o in batch], max_A, np.int64),
         "act_prior": pad_1d([o.act_prior for o in batch], max_A, np.float32),

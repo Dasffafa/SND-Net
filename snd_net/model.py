@@ -168,14 +168,28 @@ class SNDEntityTransformer(nn.Module):
         )
         self.final_norm = nn.LayerNorm(d)
 
-        # Rolling head (stop bit + per-hero lock logits)
-        self.roll_stop_head = nn.Linear(d, 1)
-        self.roll_lock_head = nn.Linear(d, 1)
+        # Rolling head (Q-based expectation comparison + zero-init residual heads)
+        self.face_scorer = nn.Sequential(
+            nn.Linear(d * 2, d),
+            nn.GELU(),
+            nn.Linear(d, d // 2),
+            nn.GELU(),
+            nn.Linear(d // 2, 1),
+        )
+        self.face_prior_alpha = nn.Parameter(torch.tensor(1.0))
+        self.roll_tau_raw = nn.Parameter(torch.tensor(1.0))
+        self.roll_beta_raw = nn.Parameter(torch.tensor(1.0))
+        self.roll_stop_res = nn.Linear(d, 1)
+        self.roll_lock_res = nn.Linear(d, 1)
+        nn.init.zeros_(self.roll_stop_res.weight)
+        nn.init.zeros_(self.roll_stop_res.bias)
+        nn.init.zeros_(self.roll_lock_res.weight)
+        nn.init.zeros_(self.roll_lock_res.bias)
 
-        # Action pointer head (with 1-step native snapshot preview scalars)
+        # Action pointer head (with current die-face feature for USE_DIE + 1-step preview scalars)
         self.act_kind_emb = nn.Embedding(8, d // 2)
         self.act_scorer = nn.Sequential(
-            nn.Linear(d * 2 + d // 2 + NUM_ACT_PREVIEW, d),
+            nn.Linear(d * 3 + d // 2 + NUM_ACT_PREVIEW, d),
             nn.GELU(),
             nn.Linear(d, 1),
         )
@@ -194,7 +208,9 @@ class SNDEntityTransformer(nn.Module):
         denom = mask.sum(dim=-1, keepdim=True).clamp(min=1).to(emb.dtype)
         return (emb * mask.unsqueeze(-1)).sum(dim=-2) / denom
 
-    def encode_tokens(self, batch: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
+    def encode_tokens(
+        self, batch: dict[str, torch.Tensor]
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         B, T = batch["tok_type"].shape
         d = self.cfg.d_model
         device = batch["tok_type"].device
@@ -348,29 +364,52 @@ class SNDEntityTransformer(nn.Module):
         for blk in self.blocks:
             x = blk(x, pad_mask, g)
         x = self.final_norm(x)
-        return x, x[:, 0]
+        return x, x[:, 0], side_proj_out, hero_up_eff
 
     def forward(self, batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-        x, g_out = self.encode_tokens(batch)
+        x, g_out, side_proj_out, hero_up_eff = self.encode_tokens(batch)
         d = self.cfg.d_model
+        B, max_H = batch["hero_tok_indices"].shape
 
-        # 输出头 A：掷骰阶段 Multi-Binary 停骰与锁骰 logits
-        stop_logit = self.roll_stop_head(g_out).squeeze(-1)  # [B]
+        # 输出头 A：基于逐面价值 Q(h, s) 与重掷期望对比的掷骰停骰/锁骰头
         h_idx = batch["hero_tok_indices"].unsqueeze(-1).expand(-1, -1, d)
         h_feats = torch.gather(x, 1, h_idx)  # [B, max_H, d]
-        lock_logits = self.roll_lock_head(h_feats).squeeze(-1)  # [B, max_H]
+        side_idx = batch["hero_tok_indices"].view(B, max_H, 1, 1).expand(-1, -1, 6, d)
+        h_sides_emb = torch.gather(side_proj_out, 1, side_idx)  # [B, max_H, 6, d]
+        h_sides_base = torch.gather(batch["hero_sides_base_val"], 1, batch["hero_tok_indices"].unsqueeze(-1).expand(-1, -1, 6))
+        h_up_idx = torch.gather(batch["hero_up_idx"], 1, batch["hero_tok_indices"])  # [B, max_H]
 
-        # 输出头 B：指针动作打分（支持顺劈/全体/群体多目标聚合 + 可自由学习的物品先验残差权重）与非法动作掩码
-        B, A, K = batch["act_tgt_toks"].shape
+        q_net = self.face_scorer(
+            torch.cat([h_feats.unsqueeze(2).expand(-1, -1, 6, -1), h_sides_emb], dim=-1)
+        ).squeeze(-1)  # [B, max_H, 6]
+        face_alpha = torch.clamp(self.face_prior_alpha, 0.0, 2.0)
+        q_face = face_alpha * h_sides_base + q_net  # [B, max_H, 6]
+        v_1 = q_face.mean(dim=-1)  # [B, max_H]
+        v_2 = torch.maximum(q_face, v_1.unsqueeze(-1)).mean(dim=-1)  # [B, max_H]
+        rerolls = (batch["global_vec"][:, 10] * 2.0).round()
+        v_reroll = torch.where((rerolls >= 2.0).unsqueeze(-1), v_2, v_1)
+        q_cur = torch.gather(q_face, 2, h_up_idx.unsqueeze(-1)).squeeze(-1)  # [B, max_H]
+
+        tau = F.softplus(self.roll_tau_raw) + 0.1
+        beta = F.softplus(self.roll_beta_raw) + 0.1
+        lock_logits = tau * (q_cur - v_reroll) + self.roll_lock_res(h_feats).squeeze(-1)  # [B, max_H]
+        reroll_gain = (F.relu(v_reroll - q_cur) * batch["hero_alive_mask"].float()).sum(dim=-1)  # [B]
+        stop_logit = self.roll_stop_res(g_out).squeeze(-1) - beta * reroll_gain  # [B]
+
+        # 输出头 B：指针动作打分（USE_DIE 注入当前朝上面向量 + 多目标聚合 + 物品先验残差）与非法动作掩码
+        _, A, K = batch["act_tgt_toks"].shape
         src_idx = batch["act_src_tok"].unsqueeze(-1).expand(-1, -1, d)
         src_feat = torch.gather(x, 1, src_idx)
+        src_face_feat = torch.gather(hero_up_eff, 1, src_idx) * batch["act_src_is_hero"].unsqueeze(-1).float()
         act_t_idx = batch["act_tgt_toks"]
         act_t_mask = (act_t_idx > 0).unsqueeze(-1)
         act_t_flat = act_t_idx.clamp(min=0).view(B, A * K).unsqueeze(-1).expand(-1, -1, d)
         act_t_emb = torch.gather(x, 1, act_t_flat).view(B, A, K, d) * act_t_mask
         tgt_feat = act_t_emb.sum(dim=2) / act_t_mask.sum(dim=2).clamp(min=1.0)
         kind_feat = self.act_kind_emb(batch["act_kind"])
-        act_logits = self.act_scorer(torch.cat([src_feat, tgt_feat, kind_feat, batch["act_preview"]], dim=-1)).squeeze(-1)
+        act_logits = self.act_scorer(
+            torch.cat([src_feat, src_face_feat, tgt_feat, kind_feat, batch["act_preview"]], dim=-1)
+        ).squeeze(-1)
         act_logits = act_logits + self.item_prior_alpha * batch["act_prior"]
         act_logits = act_logits.masked_fill(~batch["act_mask"], float("-inf"))
 

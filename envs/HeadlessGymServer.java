@@ -11,6 +11,7 @@ import com.tann.dice.gameplay.content.ent.Monster;
 import com.tann.dice.gameplay.content.ent.die.Die;
 import com.tann.dice.gameplay.content.ent.die.side.EntSide;
 import com.tann.dice.gameplay.content.ent.group.PartyLayoutType;
+import com.tann.dice.gameplay.content.ent.type.EntType;
 import com.tann.dice.gameplay.content.ent.type.HeroCol;
 import com.tann.dice.gameplay.content.ent.type.HeroType;
 import com.tann.dice.gameplay.content.ent.type.MonsterType;
@@ -1416,7 +1417,7 @@ public class HeadlessGymServer {
         sb.append(",\"sides\":[");
         for (int i = 0; i < sides.size(); i++) {
             if (i > 0) sb.append(',');
-            appendSideEffJson(sb, sides.get(i));
+            appendSideEffJson(sb, sides.get(i), h.getEntType());
         }
         sb.append(']');
 
@@ -1547,8 +1548,12 @@ public class HeadlessGymServer {
     }
 
     public static void appendSideEffJson(StringBuilder sb, EntSideState ss) {
+        appendSideEffJson(sb, ss, null);
+    }
+
+    public static void appendSideEffJson(StringBuilder sb, EntSideState ss, EntType entType) {
         if (ss == null) {
-            sb.append("{\"t\":0,\"v\":0,\"kw\":[],\"fr\":0,\"tgt\":0,\"orig_t\":0,\"orig_v\":0}");
+            sb.append("{\"t\":0,\"v\":0,\"kw\":[],\"fr\":0,\"tgt\":0,\"orig_t\":0,\"orig_v\":0,\"val\":0.0}");
             return;
         }
         Eff eff = ss.getCalculatedEffect();
@@ -1568,13 +1573,25 @@ public class HeadlessGymServer {
             }
         }
         if (eff == null) {
-            sb.append("{\"t\":0,\"v\":0,\"kw\":[],\"fr\":0,\"tgt\":0,\"orig_t\":").append(origT).append(",\"orig_v\":").append(origV).append('}');
+            sb.append("{\"t\":0,\"v\":0,\"kw\":[],\"fr\":0,\"tgt\":0,\"orig_t\":").append(origT).append(",\"orig_v\":").append(origV).append(",\"val\":0.0}");
             return;
         }
         EffType et = eff.getType();
         int val = (et == EffType.空白 || eff.getValue() == -999) ? 0 : eff.getValue();
         int fr = eff.isFriendly() ? 1 : 0;
         int tgt = eff.getTargetingType() != null ? eff.getTargetingType().ordinal() : 0;
+        float baseVal = 0.0f;
+        if (entType != null && !isPetrified && !isExerted && !isSpent && et != EffType.空白) {
+            try {
+                baseVal = EntSide.getValueFromEffect(eff, 1, entType, true) / 5.0f;
+                if (Float.isNaN(baseVal) || Float.isInfinite(baseVal)) {
+                    baseVal = 0.0f;
+                }
+                baseVal = Math.max(-3.0f, Math.min(5.0f, baseVal));
+            } catch (Throwable ignored) {
+                baseVal = 0.0f;
+            }
+        }
         sb.append("{\"t\":").append(calcOrd);
         sb.append(",\"v\":").append(val);
         sb.append(",\"kw\":[");
@@ -1586,7 +1603,8 @@ public class HeadlessGymServer {
         sb.append("],\"fr\":").append(fr);
         sb.append(",\"tgt\":").append(tgt);
         sb.append(",\"orig_t\":").append(origT);
-        sb.append(",\"orig_v\":").append(origV).append('}');
+        sb.append(",\"orig_v\":").append(origV);
+        sb.append(",\"val\":").append(String.format(java.util.Locale.US, "%.4f", baseVal)).append('}');
     }
 
     public static void appendEffJson(StringBuilder sb, Eff eff) {

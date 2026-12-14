@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import random
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -206,8 +207,18 @@ def find_latest_checkpoint(save_dir: Path | str) -> Path | None:
     return latest
 
 
+def _set_global_seeds(seed: int) -> None:
+    """Fix Python, NumPy, and PyTorch PRNG seeds for reproducible runs."""
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
 # 主训练循环：多环境并行采样 -> GAE 与辅助目标回填 -> PPO + Aux 反向传播更新
 def run_training(args: argparse.Namespace) -> None:
+    _set_global_seeds(args.seed)
     if getattr(args, "fresh", False):
         rm_ckpts = 0
         if args.save_dir and Path(args.save_dir).is_dir():
@@ -311,10 +322,14 @@ def run_training(args: argparse.Namespace) -> None:
 
     # 每局轮换起始关:若按环境索引固定取模,少量并行环境会永远只练其中几组关卡。
     curriculum_cursor = 0
+    retry_rng = np.random.default_rng(args.seed + 7919)
+    full_mix_prob = float(np.clip(getattr(args, "curriculum_full_prob", 0.25), 0.0, 1.0))
 
     def curriculum_start() -> int:
         nonlocal curriculum_cursor
         if not curriculum_levels:
+            return 0
+        if full_mix_prob > 0.0 and float(retry_rng.random()) < full_mix_prob:
             return 0
         lvl = int(curriculum_levels[curriculum_cursor % len(curriculum_levels)])
         curriculum_cursor += 1
@@ -324,7 +339,7 @@ def run_training(args: argparse.Namespace) -> None:
     if curriculum_levels:
         args.retry_on_death_prob = 0.0
         args.snapshot_mix_prob = 0.0
-        print(f"[SND-Net] Curriculum pairs (start -> boss): {curriculum_levels}")
+        print(f"[SND-Net] Curriculum pairs (start -> boss): {curriculum_levels} (full_run_mix={full_mix_prob:.0%})")
 
     ep_seeds = [args.seed + i * 9973 for i in range(n_envs)]
     ep_cur_level = [curriculum_start() for _ in range(n_envs)]
@@ -336,7 +351,6 @@ def run_training(args: argparse.Namespace) -> None:
     failure_pool: list[tuple[int, str]] = []
     ep_is_retry = [False] * n_envs
     ep_is_snapshot = [False] * n_envs
-    retry_rng = np.random.default_rng(args.seed + 7919)
     ep_ids = [i * 100000 for i in range(n_envs)]
     battle_ids = [i * 1000000 for i in range(n_envs)]
     ep_returns = [0.0 for _ in range(n_envs)]
@@ -995,7 +1009,25 @@ def main() -> None:
         default="",
         help="课程训练起始关列表(逗号分隔，必须为4n-1)，每局打完下一关Boss即结束；留空为完整新局",
     )
+    p.add_argument(
+        "--curriculum-full-prob",
+        type=float,
+        default=0.25,
+        help="课程训练时混入完整新局（从第1关开始）的概率，防止前两关OOD（默认0.25）",
+    )
     p.add_argument("--eval-level", type=int, default=0, help="评估时从该4n-1关开始；0 为完整新局")
+    p.add_argument(
+        "--eval-mode",
+        type=str,
+        default="greedy",
+        choices=("greedy", "stochastic", "random", "all"),
+        help="独立评估模式：greedy / stochastic / random(随机基线) / all(三者同测)",
+    )
+    p.add_argument(
+        "--allow-partial-load",
+        action="store_true",
+        help="允许 --eval-episodes 在权重键不完全匹配时以 strict=False 加载（默认 strict=True）",
+    )
     args = p.parse_args()
     data_root = Path(os.environ.get("SND_DATA_DIR", r"H:\SND-Net-Data"))
     batch = args.run_name.strip() or "default"
@@ -1006,22 +1038,38 @@ def main() -> None:
     if not args.log_dir:
         args.log_dir = str(data_root / "logs" / batch) if args.run_name.strip() else str(data_root / "logs")
     if args.eval_episodes > 0:
+        _set_global_seeds(args.seed)
         device = torch.device("cuda" if (torch.cuda.is_available() and not args.cpu) else "cpu")
-        probe = SNDGymEnv(difficulty=args.difficulty)
-        try:
-            cfg = ModelConfig.cpu_test(probe.meta) if args.preset == "cpu_test" else ModelConfig.rtx4060(probe.meta)
-        finally:
-            probe.close()
-        model = SNDEntityTransformer(cfg).to(device)
-        ckpt_path = Path(args.resume) if args.resume and args.resume.lower() not in ("auto", "latest") else find_latest_checkpoint(args.save_dir)
-        if ckpt_path is None or not ckpt_path.is_file():
-            raise FileNotFoundError("--eval-episodes requires a checkpoint via --resume or --save-dir")
-        ckpt = torch.load(ckpt_path, map_location=device, weights_only=True)
-        model.load_state_dict(ckpt["model"], strict=False)
         seeds = list(range(args.eval_seed, args.eval_seed + args.eval_episodes))
-        report = evaluate_fixed_seeds(
-            model, device, args.difficulty, seeds, curriculum_start_level=args.eval_level
-        )
+        model: SNDEntityTransformer | None = None
+        if args.eval_mode != "random":
+            probe = SNDGymEnv(difficulty=args.difficulty)
+            try:
+                cfg = ModelConfig.cpu_test(probe.meta) if args.preset == "cpu_test" else ModelConfig.rtx4060(probe.meta)
+            finally:
+                probe.close()
+            model = SNDEntityTransformer(cfg).to(device)
+            ckpt_path = Path(args.resume) if args.resume and args.resume.lower() not in ("auto", "latest") else find_latest_checkpoint(args.save_dir)
+            if ckpt_path is None or not ckpt_path.is_file():
+                raise FileNotFoundError("--eval-episodes requires a checkpoint via --resume or --save-dir")
+            ckpt = torch.load(ckpt_path, map_location=device, weights_only=True)
+            if args.allow_partial_load:
+                missing, unexpected = model.load_state_dict(ckpt["model"], strict=False)
+                if missing or unexpected:
+                    print(f"[SND-Net] Eval partial load: missing={missing}, unexpected={unexpected}", flush=True)
+            else:
+                model.load_state_dict(ckpt["model"], strict=True)
+        if args.eval_mode == "all":
+            report = {
+                m: evaluate_fixed_seeds(
+                    model, device, args.difficulty, seeds, curriculum_start_level=args.eval_level, mode=m, eval_rng_seed=args.seed
+                )
+                for m in ("greedy", "stochastic", "random")
+            }
+        else:
+            report = evaluate_fixed_seeds(
+                model, device, args.difficulty, seeds, curriculum_start_level=args.eval_level, mode=args.eval_mode, eval_rng_seed=args.seed
+            )
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return
     run_training(args)

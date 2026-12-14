@@ -24,6 +24,8 @@ import com.tann.dice.gameplay.content.ent.Hero;
 import com.tann.dice.gameplay.content.ent.Monster;
 import com.tann.dice.gameplay.content.ent.die.Die;
 import com.tann.dice.gameplay.content.ent.die.EntDie;
+import com.tann.dice.gameplay.content.ent.die.side.EntSide;
+import com.tann.dice.gameplay.content.ent.type.EntType;
 import com.tann.dice.gameplay.content.ent.type.HeroCol;
 import com.tann.dice.gameplay.content.ent.type.HeroType;
 import com.tann.dice.gameplay.content.item.Item;
@@ -1020,7 +1022,7 @@ public class LiveAdvisorLauncher {
         List<EntSideState> sides = hs.getAllSideStates();
         for (int i = 0; i < sides.size(); i++) {
             if (i > 0) sb.append(',');
-            appendEffJson(sb, sides.get(i).getCalculatedEffect());
+            appendSideEffJson(sb, sides.get(i), h.getEntType());
         }
         sb.append("],\"traits\":[");
         List<Personal> personals = hs.getActivePersonals();
@@ -1063,6 +1065,39 @@ public class LiveAdvisorLauncher {
             sb.append(Math.floorMod(personals.get(i).getClass().getSimpleName().hashCode(), 512));
         }
         sb.append("]}");
+    }
+
+    private static void appendSideEffJson(StringBuilder sb, EntSideState ss, EntType entType) {
+        if (ss == null) {
+            sb.append("{\"t\":0,\"v\":0,\"kw\":[],\"val\":0.0}");
+            return;
+        }
+        Eff eff = ss.getCalculatedEffect();
+        if (eff == null) {
+            sb.append("{\"t\":0,\"v\":0,\"kw\":[],\"val\":0.0}");
+            return;
+        }
+        EffType et = eff.getType();
+        int val = (et == EffType.空白 || eff.getValue() == -999) ? 0 : eff.getValue();
+        float baseVal = 0.0f;
+        if (entType != null && et != EffType.空白) {
+            try {
+                baseVal = EntSide.getValueFromEffect(eff, 1, entType, true) / 5.0f;
+                if (Float.isNaN(baseVal) || Float.isInfinite(baseVal)) {
+                    baseVal = 0.0f;
+                }
+                baseVal = Math.max(-3.0f, Math.min(5.0f, baseVal));
+            } catch (Throwable ignored) {
+                baseVal = 0.0f;
+            }
+        }
+        sb.append("{\"t\":").append(et.ordinal()).append(",\"v\":").append(val).append(",\"kw\":[");
+        List<Keyword> kws = eff.getKeywords();
+        for (int i = 0; i < kws.size(); i++) {
+            if (i > 0) sb.append(',');
+            sb.append(kws.get(i).ordinal());
+        }
+        sb.append("],\"val\":").append(String.format(java.util.Locale.US, "%.4f", baseVal)).append("}");
     }
 
     private static void appendEffJson(StringBuilder sb, Eff eff) {

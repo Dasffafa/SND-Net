@@ -158,17 +158,27 @@ def _hero_side_desc(
 
 
 def evaluate_fixed_seeds(
-    model: SNDEntityTransformer,
+    model: SNDEntityTransformer | None,
     device: torch.device,
     difficulty: int,
     seeds: list[int],
     max_steps: int = 10000,
     curriculum_start_level: int = 0,
+    mode: str = "greedy",
+    eval_rng_seed: int = 0,
 ) -> dict[str, Any]:
-    """Evaluate greedy policy on independent runs with a fixed seed list."""
+    """Evaluate greedy, stochastic, or random policy on independent runs with fixed seeds."""
+    if mode not in ("greedy", "stochastic", "random"):
+        raise ValueError(f"Unsupported eval mode: {mode}")
+    if mode != "random" and model is None:
+        raise ValueError(f"mode={mode!r} requires a model")
     results: list[dict[str, Any]] = []
-    was_training = model.training
-    model.eval()
+    was_training = model.training if model is not None else False
+    if model is not None:
+        model.eval()
+    rng = np.random.default_rng(eval_rng_seed)
+    torch_gen = torch.Generator(device=device)
+    torch_gen.manual_seed(eval_rng_seed)
     try:
         for seed in seeds:
             env = SNDGymEnv(difficulty=difficulty)
@@ -179,16 +189,37 @@ def evaluate_fixed_seeds(
                 info: dict[str, Any] = {}
                 while not done and steps < max_steps:
                     enc = encode_obs(obs)
-                    with torch.no_grad():
-                        out = model(collate_obs([enc], device))
-                    if enc.phase_id == PHASE_TO_ID["ROLLING"]:
-                        lock_prob = torch.sigmoid(out["lock_logits"][0]).cpu().numpy()
-                        lock = [int(p >= 0.5 and alive) for p, alive in zip(lock_prob, enc.hero_alive_mask)]
-                        stop = int(torch.sigmoid(out["stop_logit"][0]).item() >= 0.5)
-                        obs, _reward, done, info = env.step_rolling(lock, stop)
+                    if mode == "random":
+                        if enc.phase_id == PHASE_TO_ID["ROLLING"]:
+                            lock = [int(rng.integers(0, 2)) if alive else 0 for alive in enc.hero_alive_mask]
+                            stop = int(rng.integers(0, 2))
+                            obs, _reward, done, info = env.step_rolling(lock, stop)
+                        else:
+                            n_act = max(1, int(enc.act_mask.sum()))
+                            action = int(rng.integers(0, n_act))
+                            obs, _reward, done, info = env.step_action(action)
                     else:
-                        action = int(out["act_logits"][0].argmax().item())
-                        obs, _reward, done, info = env.step_action(action)
+                        with torch.no_grad():
+                            out = model(collate_obs([enc], device))
+                        if enc.phase_id == PHASE_TO_ID["ROLLING"]:
+                            lock_prob = torch.sigmoid(out["lock_logits"][0])
+                            stop_prob = torch.sigmoid(out["stop_logit"][0])
+                            if mode == "stochastic":
+                                lock_sample = torch.bernoulli(lock_prob, generator=torch_gen).cpu().numpy()
+                                lock = [int(s > 0.5 and alive) for s, alive in zip(lock_sample, enc.hero_alive_mask)]
+                                stop = int(torch.bernoulli(stop_prob, generator=torch_gen).item() > 0.5)
+                            else:
+                                lock_np = lock_prob.cpu().numpy()
+                                lock = [int(p >= 0.5 and alive) for p, alive in zip(lock_np, enc.hero_alive_mask)]
+                                stop = int(stop_prob.item() >= 0.5)
+                            obs, _reward, done, info = env.step_rolling(lock, stop)
+                        else:
+                            if mode == "stochastic":
+                                probs = torch.softmax(out["act_logits"][0], dim=-1)
+                                action = int(torch.multinomial(probs, num_samples=1, generator=torch_gen).item())
+                            else:
+                                action = int(out["act_logits"][0].argmax().item())
+                            obs, _reward, done, info = env.step_action(action)
                     steps += 1
                 results.append({
                     "seed": int(seed),
@@ -201,13 +232,20 @@ def evaluate_fixed_seeds(
             finally:
                 env.close()
     finally:
-        if was_training:
+        if model is not None and was_training:
             model.train()
     wins = sum(r["victory"] is True for r in results)
     losses = sum(r["victory"] is False for r in results)
+    mean_level = float(np.mean([r["level"] for r in results])) if results else None
     return {
-        "episodes": len(results), "wins": wins, "losses": losses,
+        "mode": mode,
+        "eval_type": "curriculum_pair" if curriculum_start_level > 0 else "full_run",
+        "curriculum_start_level": int(curriculum_start_level),
+        "episodes": len(results),
+        "wins": wins,
+        "losses": losses,
         "win_rate": wins / len(results) if results else None,
+        "mean_level": mean_level,
         "results": results,
     }
 # 使用给定模型跑完一局复盘，输出人类可读战报与原版游戏 Paste 码并保存文件
@@ -573,7 +611,9 @@ def run_replay(args: argparse.Namespace) -> None:
                 padded[:, : w_old.shape[1]] = w_old.to(padded.device)
                 sd = dict(sd)
                 sd["global_proj.weight"] = padded
-        model.load_state_dict(sd, strict=False)
+        missing, unexpected = model.load_state_dict(sd, strict=False)
+        if missing or unexpected:
+            print(f"[eval_replay] load_state_dict(strict=False): missing={len(missing)}, unexpected={len(unexpected)}")
 
     generate_replay_from_model(
         model=model,

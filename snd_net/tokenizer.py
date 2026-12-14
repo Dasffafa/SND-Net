@@ -39,7 +39,7 @@ MAX_OPT_MODS = 8
 
 
 # 线性截断归一化：保留小整数精确等距与可加减性，同时防止极端指数值打爆梯度
-def norm_lin(x: float, scale: float, lo: float = 0.0, hi: float = 40.0) -> float:
+def norm_lin(x: float, scale: float, lo: float = 0.0, hi: float = 100.0) -> float:
     v = float(x)
     if v < lo:
         v = lo

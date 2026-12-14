@@ -73,7 +73,7 @@ class SNDGymEnv:
             ],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=None if os.environ.get("SND_GYM_STDERR") == "1" else subprocess.DEVNULL,
             text=True,
             encoding="utf-8",
             bufsize=1,
@@ -108,7 +108,12 @@ class SNDGymEnv:
             ) from exc
 
     # 重置到一局新的经典模式运行，返回初始局面观测（周期性重启 JVM 防止长跑堆内存累积触发 OOM）
-    def reset(self, seed: int | None = None, difficulty: int | None = None) -> dict[str, Any]:
+    def reset(
+        self,
+        seed: int | None = None,
+        difficulty: int | None = None,
+        curriculum_start_level: int = 0,
+    ) -> dict[str, Any]:
         self._reset_count += 1
         need_recycle = (
             (self.recycle_every_resets > 0 and self._reset_count >= self.recycle_every_resets)
@@ -121,6 +126,8 @@ class SNDGymEnv:
             "cmd": "reset",
             "difficulty": self.difficulty if difficulty is None else int(difficulty),
         }
+        if curriculum_start_level > 0:
+            req["curriculum_start_level"] = int(curriculum_start_level)
         if seed is not None:
             req["seed"] = int(seed)
         try:
@@ -184,6 +191,10 @@ class SNDGymEnv:
     # 人类可读战报专用：获取当前局面的中文名称、动作描述及原版游戏 SaveState 粘贴码
     def get_trace_labels(self) -> dict[str, Any]:
         return self._rpc({"cmd": "trace_labels"})
+
+    def get_game_rules(self) -> dict[str, Any]:
+        """Runtime export of campaign levels, zones, monsters, heroes, items and vocabulary."""
+        return self._rpc({"cmd": "game_rules"})
 
     def get_loadout_summary(self) -> str:
         return str(self._rpc({"cmd": "loadout_summary"}).get("summary", ""))

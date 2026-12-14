@@ -2,17 +2,23 @@ import com.badlogic.gdx.graphics.Color;
 import com.badlogic.gdx.utils.JsonReader;
 import com.badlogic.gdx.utils.JsonValue;
 import com.tann.dice.gameplay.battleTest.Difficulty;
+import com.tann.dice.gameplay.battleTest.Zone;
+import com.tann.dice.gameplay.battleTest.template.BossTemplateLibrary;
 import com.tann.dice.gameplay.content.ent.Ent;
 import com.tann.dice.gameplay.content.ent.EntSize;
 import com.tann.dice.gameplay.content.ent.Hero;
 import com.tann.dice.gameplay.content.ent.Monster;
 import com.tann.dice.gameplay.content.ent.die.Die;
+import com.tann.dice.gameplay.content.ent.die.side.EntSide;
 import com.tann.dice.gameplay.content.ent.group.PartyLayoutType;
 import com.tann.dice.gameplay.content.ent.type.HeroCol;
 import com.tann.dice.gameplay.content.ent.type.HeroType;
 import com.tann.dice.gameplay.content.ent.type.MonsterType;
+import com.tann.dice.gameplay.content.ent.type.lib.HeroTypeLib;
 import com.tann.dice.gameplay.content.item.Item;
+import com.tann.dice.gameplay.content.item.ItemLib;
 import com.tann.dice.gameplay.context.DungeonContext;
+import com.tann.dice.gameplay.context.config.ContextConfig;
 import com.tann.dice.gameplay.effect.eff.Eff;
 import com.tann.dice.gameplay.effect.eff.EffType;
 import com.tann.dice.gameplay.effect.eff.TargetingType;
@@ -30,6 +36,7 @@ import com.tann.dice.gameplay.fightLog.command.Command;
 import com.tann.dice.gameplay.fightLog.command.EndTurnCommand;
 import com.tann.dice.gameplay.fightLog.command.TargetableCommand;
 import com.tann.dice.gameplay.modifier.Modifier;
+import com.tann.dice.gameplay.mode.Mode;
 import com.tann.dice.gameplay.phase.levelEndPhase.rewardPhase.decisionPhase.choice.choosable.Choosable;
 import com.tann.dice.gameplay.phase.levelEndPhase.rewardPhase.decisionPhase.choice.choosable.ChoosableType;
 import com.tann.dice.gameplay.phase.levelEndPhase.rewardPhase.decisionPhase.choice.choosable.special.AndChoosable;
@@ -66,17 +73,21 @@ public class HeadlessGymServer {
     private static final int MAX_ACTIONS_PER_TURN = 64;
     private static final int MAX_TURNS_PER_BATTLE = 50;
     private static final float HP_PHI_COEF = 0.02f;
-    private static final float DENSE_BATTLE_CAP = 0.0f;
+    private static final float DENSE_BATTLE_CAP = 0.05f;
 
     private HeadlessBattleController ctrl;
     private boolean rollingStoppedThisTurn = false;
     private int actionsThisTurn = 0;
     private int currentBattleLevel = -1;
+    private int curriculumStartLevel = 0;
+    private int curriculumTargetLevel = 0;
 
     // Per-battle reward tracking
     private float denseRewardThisBattle = 0f;
     private float remainingKillCap = 0f;
     private float prevPhi = 0f;
+    private int prevFutureDeadCount = 0;
+    private int prevSaveCheckTurn = -1;
     private final Set<Ent> rewardedDeadEnemies = new HashSet<>();
     private final Set<Ent> penalizedDeadHeroes = new HashSet<>();
     private final Map<Ent, Integer> prevHeroHp = new HashMap<>();
@@ -184,7 +195,8 @@ public class HeadlessGymServer {
             case "reset": {
                 long seed = extractLong(jsonLine, "seed", System.nanoTime());
                 int diff = extractInt(jsonLine, "difficulty", 2);
-                reset(seed, diff);
+                int curriculumStart = extractInt(jsonLine, "curriculum_start_level", 0);
+                reset(seed, diff, curriculumStart);
                 return buildObsJson();
             }
             case "reset_snapshot": {
@@ -219,6 +231,8 @@ public class HeadlessGymServer {
                 return "{\"summary\":" + jsonStr(buildPartyLoadoutSummary()) + "}";
             case "trace_labels":
                 return buildTraceLabelsJson();
+            case "game_rules":
+                return buildGameRulesJson();
             case "quit":
                 return "{\"ok\":true}";
             default:
@@ -271,7 +285,14 @@ public class HeadlessGymServer {
     }
 
     private void reset(long seed, int difficultyIdx) {
+        reset(seed, difficultyIdx, 0);
+    }
+
+    private void reset(long seed, int difficultyIdx, int curriculumStartLevel) {
         ctrl = new HeadlessBattleController(seed);
+        curriculumStartLevel = Math.max(0, curriculumStartLevel);
+        this.curriculumStartLevel = curriculumStartLevel;
+        this.curriculumTargetLevel = curriculumStartLevel > 0 ? curriculumStartLevel + 1 : 0;
         pendingDifficulty = difficultyIdx;
         pendingLoadouts.clear();
         pendingPartyLayouts.clear();
@@ -293,6 +314,15 @@ public class HeadlessGymServer {
         equipBagSnapshot.clear();
         cachedEquipActions.clear();
         cachedEquipDescs.clear();
+        if (curriculumStartLevel > 0) {
+            pendingPartyLayouts.clear();
+            PartyLayoutType[] layouts = PartyLayoutType.exceptBasic();
+            PartyLayoutType layout = layouts.length == 0 ? PartyLayoutType.基础 : layouts[(int) Math.floorMod(seed, layouts.length)];
+            ctrl.startCurriculumRun(difficultyIdx, layout, curriculumStartLevel, seed);
+            currentBattleLevel = curriculumStartLevel;
+            initBattleTracking();
+            return;
+        }
     }
 
     private void resetFromSnapshot(String snapStr, long seed) {
@@ -372,6 +402,19 @@ public class HeadlessGymServer {
             prevHeroIncoming.put(hs.getEnt(), hs.getIncomingDamage());
         }
         prevPhi = computeHpPhi(present);
+        prevSaveCheckTurn = present.getTurn();
+        prevFutureDeadCount = countLivingFutureDead(present, future);
+    }
+
+    private int countLivingFutureDead(Snapshot present, Snapshot future) {
+        if (present == null || future == null) return 0;
+        int cnt = 0;
+        for (EntState hs : present.getStates(true, null)) {
+            if (hs.isDead()) continue;
+            EntState fhs = future.getState(hs.getEnt());
+            if (fhs != null && fhs.isDead()) cnt++;
+        }
+        return cnt;
     }
 
     // 执行一步决策并结算奖励、回合推进与战后阶段流转
@@ -508,8 +551,16 @@ public class HeadlessGymServer {
                 reward += ctrl.getContext().isBossFight()
                         ? (0.30f + 0.018f * clearedLvl)
                         : (0.08f + 0.010f * clearedLvl);
-                ctrl.advanceAfterBattle();
-                if (ctrl.isRunEnded()) {
+                if (curriculumTargetLevel > 0 && clearedLvl == curriculumTargetLevel) {
+                    done = true;
+                    runVictory = true;
+                    reward += 5.0f;
+                } else {
+                    ctrl.advanceAfterBattle();
+                }
+                if (done) {
+                    // The requested curriculum pair is complete; do not advance into another level.
+                } else if (ctrl.isRunEnded()) {
                     done = true;
                     runVictory = ctrl.isRunVictory();
                     reward += runVictory ? 5.0f : -0.5f;
@@ -519,7 +570,9 @@ public class HeadlessGymServer {
 
                 }
             } else {
-                ctrl.advanceAfterBattle();
+                if (curriculumTargetLevel == 0 || ctrl.getContext().getCurrentLevelNumber() < curriculumTargetLevel) {
+                    ctrl.advanceAfterBattle();
+                }
                 done = true;
                 runVictory = false;
                 reward += -0.5f;
@@ -596,11 +649,23 @@ public class HeadlessGymServer {
                         break;
                     }
                 }
-                r += isPerma ? -0.12f : -0.04f;
+                r += isPerma ? -0.18f : -0.06f;
             }
         }
 
-        float denseAdd = 0.002f * (effDmg + effBlock + effHeal);
+        float effSave = 0f;
+        if (!ctrl.isBattleOver() && future != null) {
+            int currFutureDead = countLivingFutureDead(present, future);
+            int curTurn = present.getTurn();
+            if (curTurn != prevSaveCheckTurn) {
+                prevSaveCheckTurn = curTurn;
+            } else if (currFutureDead < prevFutureDeadCount) {
+                effSave = prevFutureDeadCount - currFutureDead;
+            }
+            prevFutureDeadCount = currFutureDead;
+        }
+
+        float denseAdd = 0.001f * effDmg + 0.003f * (effBlock + effHeal) + 0.015f * effSave;
         float allowedDense = Math.max(0f, DENSE_BATTLE_CAP - denseRewardThisBattle);
         float actualDense = Math.min(allowedDense, denseAdd);
         denseRewardThisBattle += actualDense;
@@ -772,6 +837,159 @@ public class HeadlessGymServer {
                     : ("完成 " + curHeroName + " 配装 -> 开战");
             cachedEquipDescs.add(nextDesc);
         }
+    }
+
+    // 从实际游戏资源导出课程所需规则快照：关卡序列、Boss、地区敌人、英雄/物品/效果词表
+    private String buildGameRulesJson() {
+        int diff = Math.max(0, Math.min(pendingDifficulty, Difficulty.values().length - 1));
+        ContextConfig cfg = Mode.CLASSIC.getConfigs().get(diff);
+        StringBuilder sb = new StringBuilder(1 << 18);
+        sb.append("{\"difficulty\":").append(diff);
+        sb.append(",\"difficulty_name\":").append(jsonStr(Difficulty.values()[diff].name()));
+        sb.append(",\"total_length\":").append(cfg.getTotalLength());
+
+        int[] bossLevels = cfg.getBossLevels();
+        sb.append(",\"boss_levels\":[");
+        for (int i = 0; i < bossLevels.length; i++) {
+            if (i > 0) sb.append(',');
+            sb.append(bossLevels[i]);
+        }
+        sb.append(']');
+
+        List<Zone> zoneSeq = new ArrayList<>();
+        for (TP<Zone, Integer> tp : cfg.getDefaultLevelTypes()) {
+            for (int i = 0; i < tp.b; i++) zoneSeq.add(tp.a);
+        }
+        sb.append(",\"level_types\":[");
+        List<TP<Zone, Integer>> types = cfg.getDefaultLevelTypes();
+        for (int i = 0; i < types.size(); i++) {
+            if (i > 0) sb.append(',');
+            sb.append("{\"zone\":").append(jsonStr(types.get(i).a.name()))
+              .append(",\"count\":").append(types.get(i).b).append('}');
+        }
+        sb.append(']');
+
+        int total = cfg.getTotalLength();
+        sb.append(",\"levels\":[");
+        for (int lv = 1; lv <= total; lv++) {
+            if (lv > 1) sb.append(',');
+            Zone zone = lv - 1 < zoneSeq.size()
+                    ? zoneSeq.get(lv - 1)
+                    : (zoneSeq.isEmpty() ? Zone.All : zoneSeq.get(zoneSeq.size() - 1));
+            boolean boss = cfg.isBoss(lv);
+            sb.append("{\"level\":").append(lv)
+              .append(",\"zone\":").append(jsonStr(zone.name()))
+              .append(",\"boss\":").append(boss)
+              .append('}');
+        }
+        sb.append(']');
+
+        sb.append(",\"zones\":[");
+        Zone[] zones = Zone.values();
+        for (int zi = 0; zi < zones.length; zi++) {
+            if (zi > 0) sb.append(',');
+            Zone z = zones[zi];
+            sb.append("{\"zone\":").append(jsonStr(z.name()))
+              .append(",\"monsters\":[");
+            List<MonsterType> mons = z.validMonsters;
+            for (int mi = 0; mi < mons.size(); mi++) {
+                if (mi > 0) sb.append(',');
+                appendMonsterRuleJson(sb, mons.get(mi));
+            }
+            sb.append("],\"boss_monsters\":[");
+            List<MonsterType> bosses = BossTemplateLibrary.getAllBossMonsters(z);
+            for (int mi = 0; mi < bosses.size(); mi++) {
+                if (mi > 0) sb.append(',');
+                appendMonsterRuleJson(sb, bosses.get(mi));
+            }
+            sb.append("]}");
+        }
+        sb.append(']');
+
+        sb.append(",\"heroes\":[");
+        List<HeroType> heroes = HeroTypeLib.getMasterCopy();
+        for (int hi = 0; hi < heroes.size(); hi++) {
+            if (hi > 0) sb.append(',');
+            HeroType ht = heroes.get(hi);
+            sb.append("{\"name\":").append(jsonStr(ht.getName()))
+              .append(",\"hp\":").append(ht.hp)
+              .append(",\"size\":").append(jsonStr(ht.size.name()))
+              .append(",\"sides\":");
+            appendSideListJson(sb, ht.sides);
+            sb.append('}');
+        }
+        sb.append(']');
+
+        sb.append(",\"items\":[");
+        List<Item> items = ItemLib.getMasterCopy();
+        for (int ii = 0; ii < items.size(); ii++) {
+            if (ii > 0) sb.append(',');
+            Item it = items.get(ii);
+            int tier = it.hasTier() ? it.getTier() : 0;
+            sb.append("{\"name\":").append(jsonStr(it.getName()))
+              .append(",\"tier\":").append(tier).append('}');
+        }
+        sb.append(']');
+
+        sb.append(",\"eff_types\":[");
+        EffType[] ets = EffType.values();
+        for (int i = 0; i < ets.length; i++) {
+            if (i > 0) sb.append(',');
+            sb.append(jsonStr(ets[i].name()));
+        }
+        sb.append(']');
+        sb.append(",\"blank_subtypes\":[");
+        for (int i = 0; i < BLANK_SUBTYPE_NAMES.length; i++) {
+            if (i > 0) sb.append(',');
+            sb.append(jsonStr(BLANK_SUBTYPE_NAMES[i]));
+        }
+        sb.append(']');
+        sb.append(",\"keywords\":[");
+        Keyword[] kws = Keyword.values();
+        for (int i = 0; i < kws.length; i++) {
+            if (i > 0) sb.append(',');
+            sb.append(jsonStr(kws[i].name()));
+        }
+        sb.append(']');
+        sb.append('}');
+        return sb.toString();
+    }
+
+    private void appendMonsterRuleJson(StringBuilder sb, MonsterType mt) {
+        sb.append("{\"name\":").append(jsonStr(mt.getName()))
+          .append(",\"hp\":").append(mt.hp)
+          .append(",\"size\":").append(jsonStr(mt.size.name()))
+          .append(",\"min_in_fight\":").append(mt.getMinInFight())
+          .append(",\"max_in_fight\":").append(mt.getMaxInFight())
+          .append(",\"sides\":");
+        appendSideListJson(sb, mt.sides);
+        sb.append('}');
+    }
+
+    private void appendSideListJson(StringBuilder sb, EntSide[] sides) {
+        sb.append('[');
+        if (sides != null) {
+            for (int i = 0; i < sides.length; i++) {
+                if (i > 0) sb.append(',');
+                Eff eff = sides[i] != null ? sides[i].getBaseEffect() : null;
+                if (eff == null) {
+                    sb.append("{\"t\":null,\"v\":0,\"kw\":[]}");
+                    continue;
+                }
+                sb.append("{\"t\":").append(jsonStr(eff.getType().name()))
+                  .append(",\"v\":").append(eff.getValue())
+                  .append(",\"kw\":[");
+                List<Keyword> kws = eff.getKeywords();
+                if (kws != null) {
+                    for (int k = 0; k < kws.size(); k++) {
+                        if (k > 0) sb.append(',');
+                        sb.append(jsonStr(kws.get(k).name()));
+                    }
+                }
+                sb.append("]}");
+            }
+        }
+        sb.append(']');
     }
 
     private String getCurrentPhaseName() {
@@ -1521,6 +1739,21 @@ public class HeadlessGymServer {
             return;
         }
 
+        // 预览会在状态副本上真实执行命令；个别技能(如需要目标列表的战术)在无目标预览时会抛 NPE。
+        // 用独立缓冲区隔离,失败时退化为全零预览,避免一个不可预览动作中断整个 step。
+        StringBuilder tmp = new StringBuilder(160);
+        try {
+            appendActionPreviewImpl(tmp, present, future, kind, targetable, target, heroEnts, monsterEnts);
+            sb.append(tmp);
+        } catch (Throwable t) {
+            sb.append("[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]");
+            if (heroEnts != null && monsterEnts != null) {
+                sb.append(",\"hit_h\":[],\"hit_m\":[]");
+            }
+        }
+    }
+
+    private static void appendActionPreviewImpl(StringBuilder sb, Snapshot present, Snapshot future, int kind, Targetable targetable, Ent target, List<Ent> heroEnts, List<Ent> monsterEnts) {
         Ent srcEnt = (kind == 0 && targetable != null) ? targetable.getSource() : null;
         int bSrcHp = 0, bSrcShd = 0, bSrcDead = 0, bSrcUpPip = 0, bSrcUpBlank = 1, srcUpIdx = -1;
         int bAllyHp = 0, bAllyShd = 0, bAllyDead = 0, bSidesNb = 0, bSidesPip = 0, bInc = 0, bFDead = 0;
@@ -1779,6 +2012,7 @@ public class HeadlessGymServer {
             }
             for (Keyword kw : it.getReferencedKeywords()) {
                 outKws.add(kw.ordinal());
+
             }
             Ability ab = it.getAbility();
             if (ab != null) outAbilities.add(ab);

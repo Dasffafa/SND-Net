@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -27,6 +28,7 @@ from snd_net.eval_replay import (
     format_trace_step,
     generate_replay_from_model,
     save_recorded_trace,
+    evaluate_fixed_seeds,
 )
 from snd_net.model import ModelConfig, SNDEntityTransformer
 from snd_net.tokenizer import EncodedObs, PHASE_TO_ID, collate_obs, encode_obs
@@ -48,7 +50,10 @@ class StepRecord:
     episode_id: int
     battle_id: int
     level: int
+    roll_stop_log_prob: float = 0.0
+    roll_lock_log_probs: np.ndarray | None = None
     is_macro: bool = False
+    is_snapshot: bool = False
     # 辅助监督目标（仅在对应局/战斗在当前 rollout 内结束时有效）
     has_ep_target: bool = False
     target_win: float = 0.0
@@ -57,26 +62,86 @@ class StepRecord:
     target_npd: float = 0.0
 
 
-# 广义优势估计 (GAE)：按单条环境轨迹从后往前计算优势函数与目标回报
-def compute_gae(
+# 广义优势估计 (GAE)：微观战斗步与宏观决策分别计算优势
+
+def compute_macro_micro_gae(
     rewards: np.ndarray,
     values: np.ndarray,
     dones: np.ndarray,
+    battle_ids: np.ndarray,
     last_value: float,
-    gamma: float = 0.995,
-    gae_lambda: float = 0.95,
+    gamma: float,
+    gae_lambda: float,
 ) -> tuple[np.ndarray, np.ndarray]:
+    """Match SpireNet's reverse scan: combat GAE plus a macro semi-Markov stream.
+
+    Negative battle IDs are macro actions. Between two macro actions, combat rewards
+    are discounted by their actual decision count. At an episode terminal the macro
+    trace resets; at a rollout cut the final value bootstraps both streams.
+    """
+    rewards = np.asarray(rewards, dtype=np.float64)
+    values = np.asarray(values, dtype=np.float64)
+    dones = np.asarray(dones, dtype=bool)
+    battle_ids = np.asarray(battle_ids)
     T = len(rewards)
-    adv = np.zeros(T, dtype=np.float32)
-    last_gae = 0.0
-    for t in reversed(range(T)):
-        next_non_terminal = 1.0 - float(dones[t])
-        next_val = last_value if t == T - 1 else float(values[t + 1])
-        delta = rewards[t] + gamma * next_val * next_non_terminal - values[t]
-        last_gae = delta + gamma * gae_lambda * next_non_terminal * last_gae
-        adv[t] = last_gae
-    returns = adv + values
-    return adv, returns
+    if not (len(values) == len(dones) == len(battle_ids) == T):
+        raise ValueError("GAE inputs must have equal lengths")
+    adv = np.zeros(T, dtype=np.float64)
+    if T == 0:
+        return adv.astype(np.float32), adv.astype(np.float32)
+
+    next_values = np.empty(T, dtype=np.float64)
+    next_values[:-1] = values[1:]
+    next_values[-1] = last_value
+    next_values[dones] = 0.0
+
+    micro_adv = 0.0
+    discounted_combat_rewards = 0.0
+    combat_distance = 0
+    next_macro_value = last_value
+    next_macro_adv = 0.0
+    have_next_macro = False
+
+    for t in range(T - 1, -1, -1):
+        if dones[t]:
+            discounted_combat_rewards = 0.0
+            combat_distance = 0
+            next_macro_value = 0.0
+            next_macro_adv = 0.0
+            have_next_macro = False
+            micro_adv = 0.0
+        elif t == T - 1:
+            next_macro_value = last_value
+            next_macro_adv = 0.0
+            have_next_macro = False
+        elif int(battle_ids[t]) < 0 and (t + 1 == T or int(battle_ids[t + 1]) < 0):
+            next_macro_value = next_values[t]
+            next_macro_adv = 0.0
+            have_next_macro = False
+
+        bid = int(battle_ids[t])
+        if bid < 0:
+            discount = gamma ** (1 + combat_distance)
+            macro_adv = (
+                rewards[t] + gamma * discounted_combat_rewards + discount * next_macro_value - values[t]
+                + discount * gae_lambda * float(have_next_macro) * next_macro_adv
+            )
+            adv[t] = macro_adv
+            discounted_combat_rewards = 0.0
+            combat_distance = 0
+            next_macro_value = values[t]
+            next_macro_adv = macro_adv
+            have_next_macro = True
+            micro_adv = 0.0
+        else:
+            same_combat_next = t + 1 < T and int(battle_ids[t + 1]) == bid and not dones[t]
+            delta = rewards[t] + gamma * next_values[t] - values[t]
+            micro_adv = delta + gamma * gae_lambda * float(same_combat_next) * micro_adv
+            adv[t] = micro_adv
+            discounted_combat_rewards = rewards[t] + gamma * discounted_combat_rewards
+            combat_distance += 1
+
+    return adv.astype(np.float32), (adv + values).astype(np.float32)
 
 
 # 策略重评估：计算当前网络在历史采样动作上的新对数概率与熵
@@ -92,6 +157,7 @@ def evaluate_policy_step(
     B = is_rolling.shape[0]
     log_probs = torch.zeros(B, device=is_rolling.device)
     entropies = torch.zeros(B, device=is_rolling.device)
+
 
     non_roll = ~is_rolling
     if non_roll.any():
@@ -110,9 +176,12 @@ def evaluate_policy_step(
         lock_mask = alive & not_stopping
         lp_lock = (lock_dist.log_prob(roll_lock[is_rolling].float()) * lock_mask).sum(dim=-1)
         ent_lock = (lock_dist.entropy() * lock_mask).sum(dim=-1)
+        alive_count = lock_mask.sum(dim=-1).clamp(min=1)
 
+        # Keep the joint log-probability only for diagnostics; policy updates use
+        # independent stop and per-hero factors in the PPO loss below.
         log_probs[is_rolling] = lp_stop + lp_lock
-        entropies[is_rolling] = ent_stop + ent_lock
+        entropies[is_rolling] = ent_stop + ent_lock / alive_count
 
     return log_probs, entropies, out
 
@@ -220,6 +289,8 @@ def run_training(args: argparse.Namespace) -> None:
             "updates": args.updates,
             "start_update": start_update,
             "lr": args.lr,
+            "gamma": args.gamma,
+            "gae_lambda": args.gae_lambda,
             "clip": args.clip,
             "ent_coef": args.ent_coef,
             "seed": args.seed,
@@ -235,8 +306,33 @@ def run_training(args: argparse.Namespace) -> None:
         f"rollout_steps={args.rollout_steps} updates={args.updates}"
     )
 
+    curriculum_levels = [int(x) for x in str(args.curriculum_levels).replace(" ", "").split(",") if x]
+    curriculum_levels = [lv for lv in curriculum_levels if lv >= 3 and lv % 4 == 3]
+
+    # 每局轮换起始关:若按环境索引固定取模,少量并行环境会永远只练其中几组关卡。
+    curriculum_cursor = 0
+
+    def curriculum_start() -> int:
+        nonlocal curriculum_cursor
+        if not curriculum_levels:
+            return 0
+        lvl = int(curriculum_levels[curriculum_cursor % len(curriculum_levels)])
+        curriculum_cursor += 1
+        return lvl
+
+    # 课程模式下每个 episode 只覆盖 4n-1 与 4n 两关；旧快照重试会破坏该任务边界。
+    if curriculum_levels:
+        args.retry_on_death_prob = 0.0
+        args.snapshot_mix_prob = 0.0
+        print(f"[SND-Net] Curriculum pairs (start -> boss): {curriculum_levels}")
+
     ep_seeds = [args.seed + i * 9973 for i in range(n_envs)]
-    obs_raw_list = [env.reset(seed=ep_seeds[i]) for i, env in enumerate(envs)]
+    ep_cur_level = [curriculum_start() for _ in range(n_envs)]
+    obs_raw_list = [
+        env.reset(seed=ep_seeds[i], curriculum_start_level=ep_cur_level[i])
+        for i, env in enumerate(envs)
+    ]
+    curriculum_stats: dict[int, list[int]] = {lv: [0, 0] for lv in curriculum_levels}
     failure_pool: list[tuple[int, str]] = []
     ep_is_retry = [False] * n_envs
     ep_is_snapshot = [False] * n_envs
@@ -268,6 +364,12 @@ def run_training(args: argparse.Namespace) -> None:
         t0 = time.time()
         per_env_records: list[list[StepRecord]] = [[] for _ in range(n_envs)]
         completed_ep_rets: list[float] = []
+        fresh_completed = 0
+        snapshot_completed = 0
+        fresh_wins = 0
+        fresh_losses = 0
+        snapshot_wins = 0
+        snapshot_losses = 0
         model.eval()
 
         # 阶段一：GPU 批量前向推理，随后各 Java 环境通过线程池并行推进
@@ -317,11 +419,11 @@ def run_training(args: argparse.Namespace) -> None:
                     alive = enc.hero_alive_mask
                     lock_sample = lock_sample[: len(alive)] * alive.astype(np.int64)
 
-                    lp = float(stop_dist.log_prob(torch.tensor(float(stop_act), device=device)).item())
+                    stop_lp = float(stop_dist.log_prob(torch.tensor(float(stop_act), device=device)).item())
+                    lock_lps = lock_dist.log_prob(torch.from_numpy(lock_sample).float().to(device)).cpu().numpy()
+                    lp = stop_lp
                     if stop_act == 0:
-                        alive_t = torch.from_numpy(alive).to(device)
-                        ls_t = torch.from_numpy(lock_sample).float().to(device)
-                        lp += float((lock_dist.log_prob(ls_t) * alive_t).sum().item())
+                        lp += float((lock_lps * alive).sum())
                     act_idx = 0
                     roll_probs: tuple[float, list[float]] | None = (
                         float(stop_dist.probs.item()),
@@ -336,7 +438,7 @@ def run_training(args: argparse.Namespace) -> None:
                     roll_probs = None
 
                 opt_probs = F.softmax(out["act_logits"][e_i], dim=-1).cpu().numpy() if phase_cur in OPTION_PHASES else None
-                decisions.append((enc, is_roll, val, pwin, lvl, phase_cur, act_idx, stop_act, lock_sample, lp, opt_probs, roll_probs))
+                decisions.append((enc, is_roll, val, pwin, lvl, phase_cur, act_idx, stop_act, lock_sample, lp, opt_probs, roll_probs, stop_lp if is_roll else 0.0, lock_lps if is_roll else None))
 
             # 2) 各环境阻塞式 IPC 并行执行（读管道时释放 GIL）
             futures = []
@@ -393,7 +495,7 @@ def run_training(args: argparse.Namespace) -> None:
 
             # 4) 主线程统一回填 trace/记录/计数与辅助监督目标
             for e_i, d in enumerate(decisions):
-                enc, is_roll, val, pwin, lvl, phase_cur, act_idx, stop_act, lock_sample, lp, opt_probs, roll_probs = d
+                enc, is_roll, val, pwin, lvl, phase_cur, act_idx, stop_act, lock_sample, lp, opt_probs, roll_probs, stop_lp, lock_lps = d
                 next_raw, reward, done, info = step_results[e_i]
                 if e_i in selected_loadouts:
                     next_raw = selected_loadouts[e_i]
@@ -452,6 +554,8 @@ def run_training(args: argparse.Namespace) -> None:
                     roll_stop=stop_act,
                     roll_lock=lock_sample,
                     log_prob=lp,
+                    roll_stop_log_prob=stop_lp,
+                    roll_lock_log_probs=lock_lps,
                     value=val,
                     reward=reward,
                     done=done,
@@ -460,6 +564,7 @@ def run_training(args: argparse.Namespace) -> None:
                     battle_id=battle_ids[e_i],
                     level=lvl,
                     is_macro=(phase_cur in MACRO_PHASES),
+                    is_snapshot=ep_is_snapshot[e_i],
                 )
                 per_env_records[e_i].append(rec)
 
@@ -477,6 +582,14 @@ def run_training(args: argparse.Namespace) -> None:
                 # 若整局结束，把真实胜负和剩余关卡数回填到本局所有步
                 if done:
                     won = bool(info.get("victory", False))
+                    if ep_is_snapshot[e_i]:
+                        snapshot_completed += 1
+                        snapshot_wins += int(won)
+                        snapshot_losses += int(not won)
+                    else:
+                        fresh_completed += 1
+                        fresh_wins += int(won)
+                        fresh_losses += int(not won)
                     if won:
                         ep_wins += 1
                     else:
@@ -512,6 +625,8 @@ def run_training(args: argparse.Namespace) -> None:
                         prev_r.target_win = 1.0 if won else 0.0
                         prev_r.target_levels_left = max(0.0, float(fin_lvl - prev_r.level)) / 20.0
 
+                    if curriculum_levels and ep_cur_level[e_i] in curriculum_stats:
+                        curriculum_stats[ep_cur_level[e_i]][0 if won else 1] += 1
                     ep_ids[e_i] += 1
                     ep_trace_lines[e_i].clear()
                     ep_trace_lvl[e_i] = -1
@@ -539,7 +654,14 @@ def run_training(args: argparse.Namespace) -> None:
                         and (args.snapshot_mix_prob > 0.0)
                         and (float(retry_rng.random()) < args.snapshot_mix_prob)
                     )
-                    if do_retry:
+                    if curriculum_levels:
+                        ep_is_retry[e_i] = False
+                        ep_is_snapshot[e_i] = False
+                        ep_cur_level[e_i] = curriculum_start()
+                        obs_raw_list[e_i] = envs[e_i].reset(
+                            seed=ep_seeds[e_i], curriculum_start_level=ep_cur_level[e_i]
+                        )
+                    elif do_retry:
                         try:
                             obs_raw_list[e_i] = envs[e_i].reset_from_snapshot(pre_snap, seed=ep_seeds[e_i])
                             ep_is_retry[e_i] = True
@@ -578,14 +700,21 @@ def run_training(args: argparse.Namespace) -> None:
         ret_list: list[np.ndarray] = []
         for e_i in range(n_envs):
             recs_e = per_env_records[e_i]
+            if not recs_e:
+                continue
             rews_e = np.array([r.reward for r in recs_e], dtype=np.float32)
             vals_e = np.array([r.value for r in recs_e], dtype=np.float32)
             dones_e = np.array([r.done for r in recs_e], dtype=bool)
-            adv_e, ret_e = compute_gae(rews_e, vals_e, dones_e, float(last_vals[e_i]))
+            battles_e = np.array([-1 if r.is_macro else r.battle_id for r in recs_e], dtype=np.int64)
+            adv_e, ret_e = compute_macro_micro_gae(
+                rews_e, vals_e, dones_e, battles_e, float(last_vals[e_i]), args.gamma, args.gae_lambda
+            )
             records.extend(recs_e)
             adv_list.append(adv_e)
             ret_list.append(ret_e)
 
+        if not adv_list:
+            raise RuntimeError("rollout produced no policy records")
         adv = np.concatenate(adv_list)
         returns = np.concatenate(ret_list)
         is_macro_all = np.array([r.is_macro for r in records], dtype=bool)
@@ -608,6 +737,12 @@ def run_training(args: argparse.Namespace) -> None:
         total_pi_loss = 0.0
         total_v_loss = 0.0
         total_ent = 0.0
+        total_macro_ent = 0.0
+        total_micro_ent = 0.0
+        total_macro_kl = 0.0
+        total_micro_kl = 0.0
+        n_macro_samples = 0
+        n_micro_samples = 0
         n_mb = 0
 
         for _epoch in range(args.epochs):
@@ -628,17 +763,56 @@ def run_training(args: argparse.Namespace) -> None:
                 lock_t = torch.from_numpy(lock_pad).to(device)
 
                 old_lp_t = torch.tensor([records[i].log_prob for i in mb_idx], dtype=torch.float32, device=device)
+                old_stop_lp_t = torch.tensor([records[i].roll_stop_log_prob for i in mb_idx], dtype=torch.float32, device=device)
+                old_lock_lp_pad = torch.zeros((len(mb_idx), max_H), dtype=torch.float32)
+                for row_i, rec_i in enumerate(mb_idx):
+                    if records[rec_i].roll_lock_log_probs is not None:
+                        n_lock = min(max_H, len(records[rec_i].roll_lock_log_probs))
+                        old_lock_lp_pad[row_i, :n_lock] = torch.from_numpy(records[rec_i].roll_lock_log_probs[:n_lock])
+                old_lock_lp_t = old_lock_lp_pad.to(device)
                 adv_t = torch.tensor(adv_norm[mb_idx], dtype=torch.float32, device=device)
                 ret_t = torch.tensor(returns[mb_idx], dtype=torch.float32, device=device)
 
                 new_lp, ent, out = evaluate_policy_step(model, batch, is_roll_t, act_idx_t, stop_t, lock_t)
                 ratio = torch.exp(new_lp - old_lp_t)
-                surr1 = ratio * adv_t
-                surr2 = torch.clamp(ratio, 1.0 - args.clip, 1.0 + args.clip) * adv_t
-                pi_loss = -torch.min(surr1, surr2).mean()
+                # Non-rolling actions use categorical PPO; rolling decisions are factored below.
+                pi_loss_sum = torch.zeros((), device=device)
+                pi_factor_count = torch.zeros((), device=device)
+                non_roll = ~is_roll_t
+                if non_roll.any():
+                    nr_ratio = ratio[non_roll]
+                    nr_adv = adv_t[non_roll]
+                    nr_surr = torch.minimum(
+                        nr_ratio * nr_adv,
+                        torch.clamp(nr_ratio, 1.0 - args.clip, 1.0 + args.clip) * nr_adv,
+                    )
+                    pi_loss_sum -= nr_surr.sum()
+                    pi_factor_count += nr_surr.numel()
+                roll_mask = is_roll_t
+                if roll_mask.any():
+                    stop_new_lp = Bernoulli(logits=out["stop_logit"][roll_mask]).log_prob(stop_t[roll_mask].float())
+                    stop_ratio = torch.exp(stop_new_lp - old_stop_lp_t[roll_mask])
+                    stop_adv = adv_t[roll_mask]
+                    stop_surr = torch.minimum(
+                        stop_ratio * stop_adv,
+                        torch.clamp(stop_ratio, 1.0 - args.clip, 1.0 + args.clip) * stop_adv,
+                    )
+                    pi_loss_sum -= stop_surr.sum()
+                    pi_factor_count += stop_surr.numel()
+                    roll_alive = batch["hero_alive_mask"][roll_mask]
+                    roll_valid = roll_alive & (stop_t[roll_mask] == 0).unsqueeze(-1)
+                    lock_dist = Bernoulli(logits=out["lock_logits"][roll_mask])
+                    lock_new_lp = lock_dist.log_prob(lock_t[roll_mask].float())
+                    lock_ratio = torch.exp(lock_new_lp - old_lock_lp_t[roll_mask])
+                    lock_adv = adv_t[roll_mask].unsqueeze(-1)
+                    lock_surr = torch.minimum(
+                        lock_ratio * lock_adv,
+                        torch.clamp(lock_ratio, 1.0 - args.clip, 1.0 + args.clip) * lock_adv,
+                    )
                     # 每个有效锁骰决策与停骰、普通动作一起归一化一次。
                     pi_loss_sum -= (lock_surr * roll_valid).sum()
                     pi_factor_count += roll_valid.sum()
+                pi_loss = pi_loss_sum / pi_factor_count.clamp(min=1)
                 v_loss = 0.5 * F.mse_loss(out["value"], ret_t)
                 is_macro_t = torch.tensor([records[i].is_macro for i in mb_idx], dtype=torch.bool, device=device)
                 ent_w = torch.where(is_macro_t, torch.full_like(ent, args.macro_ent_coef), torch.full_like(ent, args.ent_coef))
@@ -668,6 +842,16 @@ def run_training(args: argparse.Namespace) -> None:
                 total_pi_loss += float(pi_loss.item())
                 total_v_loss += float(v_loss.item())
                 total_ent += float(ent.mean().item())
+                macro_mask = is_macro_t
+                micro_mask = ~is_macro_t
+                if macro_mask.any():
+                    total_macro_ent += float(ent[macro_mask].sum().item())
+                    total_macro_kl += float((ratio[macro_mask] - 1.0 - torch.log(ratio[macro_mask])).sum().item())
+                    n_macro_samples += int(macro_mask.sum().item())
+                if micro_mask.any():
+                    total_micro_ent += float(ent[micro_mask].sum().item())
+                    total_micro_kl += float((ratio[micro_mask] - 1.0 - torch.log(ratio[micro_mask])).sum().item())
+                    n_micro_samples += int(micro_mask.sum().item())
                 n_mb += 1
 
         dt = time.time() - t0
@@ -712,22 +896,44 @@ def run_training(args: argparse.Namespace) -> None:
 
         # 每 N 次 update 写入一条结构化 JSONL 训练日志
         if log_path is not None and (update % args.log_every == 0 or update == args.updates):
+            snapshot_samples = sum(r.is_snapshot for r in records)
+            fresh_samples = len(records) - snapshot_samples
             log_entry = {
                 "type": "update",
                 "time": time.strftime("%Y-%m-%d %H:%M:%S"),
                 "update": update,
                 "updates_total": args.updates,
                 "samples": N,
+                "macro_samples": int(is_macro_all.sum()),
+                "micro_samples": int((~is_macro_all).sum()),
+                "snapshot_samples": int(snapshot_samples),
+                "fresh_samples": int(fresh_samples),
+                "gamma": args.gamma,
+                "gae_lambda": args.gae_lambda,
                 "sps": round(sps, 2),
                 "loss": round(total_loss_sum / n_mb, 6),
                 "pi_loss": round(total_pi_loss / n_mb, 6),
                 "v_loss": round(total_v_loss / n_mb, 6),
                 "entropy": round(total_ent / n_mb, 6),
+                "macro_entropy": round(total_macro_ent / max(1, n_macro_samples), 6),
+                "micro_entropy": round(total_micro_ent / max(1, n_micro_samples), 6),
+                "macro_approx_kl": round(total_macro_kl / max(1, n_macro_samples), 6),
+                "micro_approx_kl": round(total_micro_kl / max(1, n_micro_samples), 6),
+                "macro_adv_mean": round(float(adv[is_macro_all].mean()), 6) if is_macro_all.any() else None,
+                "micro_adv_mean": round(float(adv[~is_macro_all].mean()), 6) if (~is_macro_all).any() else None,
                 "ret": round(float(np.mean(completed_ep_rets)), 6) if completed_ep_rets else None,
                 "alpha": round(float(model.item_prior_alpha.item()), 6),
                 "wins": ep_wins,
                 "losses": ep_losses,
                 "max_level": max_level_seen,
+                "fresh_episode_completions": fresh_completed,
+                "fresh_episode_wins": fresh_wins,
+                "fresh_episode_losses": fresh_losses,
+                "snapshot_episode_completions": snapshot_completed,
+                "snapshot_episode_wins": snapshot_wins,
+                "snapshot_episode_losses": snapshot_losses,
+                "curriculum_levels": curriculum_levels,
+                "curriculum_stats": {str(k): v for k, v in curriculum_stats.items()},
                 "elapsed_sec": round(dt, 3),
                 "broke_record": broke_record,
                 "checkpoint": str(ckpt_path) if is_ckpt else None,
@@ -751,16 +957,19 @@ def main() -> None:
     p.add_argument("--epochs", type=int, default=2)
     p.add_argument("--updates", type=int, default=3)
     p.add_argument("--lr", type=float, default=3e-4)
+    p.add_argument("--gamma", type=float, default=0.995, help="奖励与GAE共用的逐决策折扣")
+    p.add_argument("--gae-lambda", type=float, default=0.95, help="宏微观GAE trace衰减系数")
     p.add_argument("--clip", type=float, default=0.2)
     p.add_argument("--ent-coef", type=float, default=0.01)
     p.add_argument("--macro-ent-coef", type=float, default=0.03, help="战外选人/选装/配装步的独立熵系数")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--cpu", action="store_true")
-    p.add_argument("--save-dir", type=str, default="checkpoints")
+    p.add_argument("--run-name", type=str, default="", help="训练批次名称（自动在 H:\\SND-Net-Data\\{checkpoints,replays,logs}\\<run-name> 下建子目录）")
+    p.add_argument("--save-dir", type=str, default="", help="checkpoint 目录（留空则使用 H:\\SND-Net-Data\\checkpoints\\<run-name|default>）")
     p.add_argument("--save-every", type=int, default=500)
-    p.add_argument("--replay-dir", type=str, default="replays")
+    p.add_argument("--replay-dir", type=str, default="", help="replay 目录（留空则使用 H:\\SND-Net-Data\\replays\\<run-name|default>）")
     p.add_argument("--replay-every", type=int, default=100, help="每 N 次 update 生成一次评估 replay（<=0 关闭）")
-    p.add_argument("--log-dir", type=str, default="logs", help="结构化训练日志目录")
+    p.add_argument("--log-dir", type=str, default="", help="结构化训练日志目录（留空则使用 H:\\SND-Net-Data\\logs）")
     p.add_argument("--log-every", type=int, default=1, help="每 N 次 update 写一条 JSONL 日志（默认每次）")
     p.add_argument("--resume", type=str, default="", help="checkpoint 路径、目录，或 auto/latest")
     p.add_argument(
@@ -775,10 +984,46 @@ def main() -> None:
         help="丢弃 save-dir 中的旧权重(.pt)和 replay-dir 中的旧战报(.md)，从头开始训练",
     )
     p.add_argument("--retry-on-death-prob", type=float, default=0.5, help="战败后以该概率从本关战前快照原地重试 1 次（0 关闭）")
+    p.add_argument("--eval-episodes", type=int, default=0, help="启动时用连续固定 seeds 做独立贪心评估；0 关闭")
+    p.add_argument("--eval-seed", type=int, default=10000, help="独立评估首个 seed")
     p.add_argument("--snapshot-mix-prob", type=float, default=0.3, help="普通重置时从高危关卡快照池采样的概率（0 关闭）")
     p.add_argument("--snapshot-pool-size", type=int, default=256, help="高危战前快照池最大容量")
     p.add_argument("--snapshot-min-level", type=int, default=5, help="进入长期高危快照池的最低关卡")
+    p.add_argument(
+        "--curriculum-levels",
+        type=str,
+        default="",
+        help="课程训练起始关列表(逗号分隔，必须为4n-1)，每局打完下一关Boss即结束；留空为完整新局",
+    )
+    p.add_argument("--eval-level", type=int, default=0, help="评估时从该4n-1关开始；0 为完整新局")
     args = p.parse_args()
+    data_root = Path(os.environ.get("SND_DATA_DIR", r"H:\SND-Net-Data"))
+    batch = args.run_name.strip() or "default"
+    if not args.save_dir:
+        args.save_dir = str(data_root / "checkpoints" / batch)
+    if not args.replay_dir:
+        args.replay_dir = str(data_root / "replays" / batch)
+    if not args.log_dir:
+        args.log_dir = str(data_root / "logs" / batch) if args.run_name.strip() else str(data_root / "logs")
+    if args.eval_episodes > 0:
+        device = torch.device("cuda" if (torch.cuda.is_available() and not args.cpu) else "cpu")
+        probe = SNDGymEnv(difficulty=args.difficulty)
+        try:
+            cfg = ModelConfig.cpu_test(probe.meta) if args.preset == "cpu_test" else ModelConfig.rtx4060(probe.meta)
+        finally:
+            probe.close()
+        model = SNDEntityTransformer(cfg).to(device)
+        ckpt_path = Path(args.resume) if args.resume and args.resume.lower() not in ("auto", "latest") else find_latest_checkpoint(args.save_dir)
+        if ckpt_path is None or not ckpt_path.is_file():
+            raise FileNotFoundError("--eval-episodes requires a checkpoint via --resume or --save-dir")
+        ckpt = torch.load(ckpt_path, map_location=device, weights_only=True)
+        model.load_state_dict(ckpt["model"], strict=False)
+        seeds = list(range(args.eval_seed, args.eval_seed + args.eval_episodes))
+        report = evaluate_fixed_seeds(
+            model, device, args.difficulty, seeds, curriculum_start_level=args.eval_level
+        )
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return
     run_training(args)
 
 

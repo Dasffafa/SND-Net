@@ -15,8 +15,10 @@ import argparse
 import glob
 import json
 import os
+import queue
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -31,6 +33,7 @@ from snd_net.tokenizer import PHASE_TO_ID, collate_obs, encode_obs
 
 
 DEFAULT_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_DATA_ROOT = Path(os.environ.get("SND_DATA_DIR", r"H:\SND-Net-Data"))
 SIDE_POS_NAMES = ("顶面", "下面", "左面", "右面", "中面", "最右面")
 ACT_KIND_NAMES = {
     0: "USE_DIE",
@@ -45,10 +48,11 @@ ACT_KIND_NAMES = {
 
 def find_default_ckpt() -> str:
     candidates: list[str] = []
+    ckpt_root = DEFAULT_DATA_ROOT / "checkpoints"
+    if ckpt_root.is_dir():
+        candidates.extend(str(p) for p in ckpt_root.rglob("snd_net_u*.pt"))
     for pat in (
-        r"H:\snd-net-checkpoints-fresh\snd_net_u*.pt",
         str(DEFAULT_ROOT / "checkpoints" / "snd_net_u*.pt"),
-        r"H:\snd-net-checkpoints-8env\snd_net_u*.pt",
     ):
         candidates.extend(glob.glob(pat))
     if not candidates:
@@ -64,23 +68,35 @@ def load_model_compat(
     device: torch.device,
 ) -> tuple[SNDEntityTransformer, dict[str, Any]]:
     ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
+    sd = dict(ckpt["model"] if "model" in ckpt else ckpt["model_state"])
     if isinstance(ckpt.get("cfg"), dict):
         cfg = ModelConfig(**ckpt["cfg"])
     elif isinstance(ckpt.get("config"), dict):
         cfg = ModelConfig(**ckpt["config"])
     else:
         cfg = ModelConfig.cpu_test(meta) if preset == "cpu_test" else ModelConfig.rtx4060(meta)
+        if "global_proj.weight" in sd:
+            cfg.d_model = int(sd["global_proj.weight"].shape[0])
+            cfg.n_heads = next((heads for heads in (6, 4, 8, 2, 1) if cfg.d_model % heads == 0), 1)
+            cfg.d_ff = int(sd.get("blocks.0.ff.0.weight", torch.empty(768, cfg.d_model)).shape[0])
+            cfg.n_layers = sum(1 for key in sd if key.startswith("blocks.") and key.endswith(".norm1.weight"))
+            cfg.num_eff_types = int(sd.get("eff_enc.eff_emb.weight", torch.empty(cfg.num_eff_types, 0)).shape[0])
+            cfg.num_keywords = int(sd.get("eff_enc.kw_emb.weight", torch.empty(cfg.num_keywords, 0)).shape[0])
+            cfg.num_hero_cols = int(sd.get("col_emb.weight", torch.empty(cfg.num_hero_cols, 0)).shape[0])
+            cfg.num_ent_sizes = int(sd.get("size_emb.weight", torch.empty(cfg.num_ent_sizes, 0)).shape[0])
+            cfg.num_traits = int(sd.get("trait_emb.weight", torch.empty(cfg.num_traits + 1, 0)).shape[0]) - 1
+            cfg.num_modifiers = int(sd.get("mod_emb.weight", torch.empty(cfg.num_modifiers + 1, 0)).shape[0]) - 1
 
     model = SNDEntityTransformer(cfg).to(device)
-    sd = dict(ckpt["model"] if "model" in ckpt else ckpt["model_state"])
 
     # 兼容早期 13 维 global_proj 权重 -> 14 维
     gp_key = "global_proj.weight"
     if gp_key in sd and sd[gp_key].shape != model.global_proj.weight.shape:
         old_w = sd[gp_key]
         new_w = torch.zeros_like(model.global_proj.weight)
+        rows = min(old_w.shape[0], new_w.shape[0])
         cols = min(old_w.shape[1], new_w.shape[1])
-        new_w[:, :cols] = old_w[:, :cols]
+        new_w[:rows, :cols] = old_w[:rows, :cols]
         sd[gp_key] = new_w
 
     missing, unexpected = model.load_state_dict(sd, strict=False)
@@ -113,22 +129,161 @@ def fmt_eff_raw(eff: dict[str, Any] | None, eff_names: list[str], kw_names: list
     return f"{t_name}(t={t}, v={v}, fr={fr}, tgt={tgt_name}, kw=[{kw_str}]{orig_txt})"
 
 
-def send_hud(proc: subprocess.Popen[str], status: str, detail: str) -> None:
+
+
+def send_hud(proc: subprocess.Popen[str], status: str, detail: str, guide: dict[str, Any]) -> None:
     if proc.stdin is None or proc.poll() is not None:
         return
     try:
-        msg = json.dumps({"cmd": "hud", "status": status, "detail": detail}, ensure_ascii=False, separators=(",", ":"))
+        msg = json.dumps({"cmd": "hud", "status": status, "detail": detail, "guide": guide}, ensure_ascii=False, separators=(",", ":"))
         proc.stdin.write(msg + "\n")
         proc.stdin.flush()
     except Exception:
         pass
 
 
+def send_act(proc: subprocess.Popen[str], payload: dict[str, Any]) -> None:
+    if proc.stdin is None or proc.poll() is not None:
+        return
+    try:
+        msg = json.dumps({"cmd": "act", **payload}, ensure_ascii=False, separators=(",", ":"))
+        proc.stdin.write(msg + "\n")
+        proc.stdin.flush()
+    except Exception:
+        pass
+
+
+class ExternalHudWindow:
+    """独立外置 Tk 辅助窗口，避免遮挡原版游戏 UI。"""
+
+    def __init__(self, ckpt_name: str, initial_auto: bool, on_toggle_auto: Any) -> None:
+        self.q: queue.Queue[tuple[str, str, list[str]]] = queue.Queue()
+        self.auto_enabled = bool(initial_auto)
+        self.on_toggle_auto = on_toggle_auto
+        self._closed = False
+        self._thread = threading.Thread(
+            target=self._run,
+            args=(ckpt_name,),
+            name="SND-ExternalHud",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def update(self, status: str, detail: str, lines: list[str]) -> None:
+        if not self._closed:
+            self.q.put((status, detail, lines))
+
+    def _run(self, ckpt_name: str) -> None:
+        try:
+            import tkinter as tk
+        except Exception:
+            return
+        root = tk.Tk()
+        root.title(f"SND-Net 实时建议 ({ckpt_name})")
+        root.geometry("560x420+20+20")
+        root.configure(bg="#11161f")
+        root.attributes("-topmost", False)
+
+        top_frame = tk.Frame(root, bg="#18202c", padx=8, pady=6)
+        top_frame.pack(fill="x")
+
+        status_var = tk.StringVar(value="等待进入游戏界面...")
+        detail_var = tk.StringVar(value="游戏内按 F8 可开关连线引导，按 F9 或点右侧按钮切换 AI 接管")
+        auto_var = tk.StringVar(value=f"AI接管: {'ON' if self.auto_enabled else 'OFF'}")
+
+        def toggle_auto() -> None:
+            self.auto_enabled = not self.auto_enabled
+            auto_var.set(f"AI接管: {'ON' if self.auto_enabled else 'OFF'}")
+            btn.configure(bg="#1f7a3e" if self.auto_enabled else "#394457")
+            self.on_toggle_auto(self.auto_enabled)
+
+        btn = tk.Button(
+            top_frame,
+            textvariable=auto_var,
+            command=toggle_auto,
+            bg="#1f7a3e" if self.auto_enabled else "#394457",
+            fg="#ffffff",
+            relief="flat",
+            padx=10,
+            pady=4,
+            font=("Microsoft YaHei UI", 10, "bold"),
+        )
+        btn.pack(side="right", padx=(8, 0))
+
+        lbl_status = tk.Label(
+            top_frame,
+            textvariable=status_var,
+            bg="#18202c",
+            fg="#ffd166",
+            anchor="w",
+            justify="left",
+            font=("Microsoft YaHei UI", 10, "bold"),
+        )
+        lbl_status.pack(fill="x")
+
+        lbl_detail = tk.Label(
+            root,
+            textvariable=detail_var,
+            bg="#11161f",
+            fg="#e6edf3",
+            anchor="w",
+            justify="left",
+            wraplength=540,
+            padx=8,
+            pady=4,
+            font=("Microsoft YaHei UI", 9),
+        )
+        lbl_detail.pack(fill="x")
+
+        text_box = tk.Text(
+            root,
+            bg="#0d1117",
+            fg="#c9d1d9",
+            insertbackground="#ffffff",
+            relief="flat",
+            padx=8,
+            pady=6,
+            font=("Consolas", 10),
+        )
+        text_box.pack(fill="both", expand=True, padx=6, pady=(0, 6))
+        text_box.configure(state="disabled")
+
+        def poll_queue() -> None:
+            latest = None
+            while True:
+                try:
+                    latest = self.q.get_nowait()
+                except queue.Empty:
+                    break
+            if latest is not None:
+                st, dt, lines = latest
+                status_var.set(st)
+                detail_var.set(dt)
+                text_box.configure(state="normal")
+                text_box.delete("1.0", "end")
+                text_box.insert("1.0", "\n".join(lines))
+                text_box.configure(state="disabled")
+            if not self._closed:
+                root.after(80, poll_queue)
+
+        def on_close() -> None:
+            self._closed = True
+            root.destroy()
+
+        root.protocol("WM_DELETE_WINDOW", on_close)
+        root.after(80, poll_queue)
+        root.mainloop()
+
+
 def run_advisor(args: argparse.Namespace) -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-    ckpt_path = args.ckpt or find_default_ckpt()
+    ckpt_path = args.ckpt
+    if args.curriculum_update is not None:
+        curriculum_dir = Path(args.curriculum_dir)
+        ckpt_path = str(curriculum_dir / f"snd_net_u{args.curriculum_update}.pt")
+    ckpt_path = ckpt_path or find_default_ckpt()
     if not ckpt_path or not Path(ckpt_path).exists():
         raise FileNotFoundError(
             f"未找到可用模型权重：{ckpt_path!r}。请通过 --ckpt 指定 .pt 路径。"
@@ -144,7 +299,7 @@ def run_advisor(args: argparse.Namespace) -> None:
     log_path: Path | None = None
     log_fp = None
     if args.save_log:
-        log_dir = snd_net_dir / "logs"
+        log_dir = DEFAULT_DATA_ROOT / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         log_path = log_dir / f"live_advisor_{ts}.jsonl"
@@ -152,14 +307,29 @@ def run_advisor(args: argparse.Namespace) -> None:
 
     child_env = os.environ.copy()
     child_env["SND_GAME_DIR"] = str(snd_game_dir)
+    child_env["SND_HUD_TTF"] = os.environ.get("SND_HUD_TTF", "")
+    native_dir = snd_net_dir / "build" / "native"
+    java_args = [_default_java_bin()]
+    if native_dir.is_dir():
+        java_args.append(f"-Djava.library.path={native_dir}")
+    native_jar = os.environ.get("GDX_FREETYPE_NATIVE_JAR", "")
+    if native_jar:
+        if not Path(native_jar).is_file():
+            raise FileNotFoundError(f"libGDX FreeType native package not found: {native_jar}")
+        classpath = f"{classpath}{os.pathsep}{native_jar}"
+    java_args.extend(["-cp", classpath, "LiveAdvisorLauncher"])
 
     print(f"[LiveAdvisor] 启动真实游戏窗口 (classpath={classpath})")
     print(f"[LiveAdvisor] 加载模型: {ckpt_path} (device={device})")
+    if args.auto:
+        print("[LiveAdvisor] AI 自动接管已开启 (游戏内按 F9 可随时切换 ON/OFF)")
+    else:
+        print("[LiveAdvisor] 提示: 游戏内按 F9 可随时开启/关闭 AI 自动接管")
     if log_path:
         print(f"[LiveAdvisor] 原始事件与输出日志 -> {log_path}")
 
     proc = subprocess.Popen(
-        [_default_java_bin(), "-cp", classpath, "LiveAdvisorLauncher"],
+        java_args,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
@@ -178,6 +348,21 @@ def run_advisor(args: argparse.Namespace) -> None:
         hello = json.loads(hello_line)
         if hello.get("event") != "hello" or not hello.get("ok"):
             raise RuntimeError(f"握手失败: {hello}")
+        if args.auto and proc.stdin is not None:
+            proc.stdin.write('{"cmd":"set_auto","enabled":1}\n')
+            proc.stdin.flush()
+
+        def _toggle_auto_from_gui(enabled: bool) -> None:
+            try:
+                if proc.stdin is not None and proc.poll() is None:
+                    proc.stdin.write(json.dumps({"cmd": "set_auto", "enabled": 1 if enabled else 0}) + "\n")
+                    proc.stdin.flush()
+            except Exception:
+                pass
+
+        ext_hud: ExternalHudWindow | None = None
+        if not args.no_window:
+            ext_hud = ExternalHudWindow(Path(ckpt_path).name, args.auto, _toggle_auto_from_gui)
 
         eff_names: list[str] = list(hello.get("eff_names", []))
         kw_names: list[str] = list(hello.get("kw_names", []))
@@ -364,6 +549,7 @@ def run_advisor(args: argparse.Namespace) -> None:
 
             hud_status = f"Lv{lvl} T{turn} {phase} | V={val:+.3f} P_win={pwin*100:.1f}% 预测余{levels_left_raw*20:.1f}关"
             hud_detail = ""
+            hud_guide: dict[str, Any] = {"phase": phase, "locks": [], "stop": 0, "target": None, "options": []}
 
             if enc.phase_id == ROLLING_ID:
                 rec_stop = "停骰(确认)" if stop_prob >= 0.5 else "继续重掷"
@@ -386,6 +572,9 @@ def run_advisor(args: argparse.Namespace) -> None:
                     )
                     lock_parts.append(f"{hn}:{rec}({lp*100:.0f}%)")
                 hud_detail = f"建议:{rec_stop} (P停={stop_prob*100:.0f}%) | " + " ".join(lock_parts)
+                hud_guide["stop"] = int(stop_prob >= 0.5)
+                hud_guide["locks"] = [int(lock_probs[i] >= 0.5) if i < n_h and bool(enc.hero_alive_mask[i]) else -1 for i in range(len(obs.get("heroes", [])))]
+                hud_guide["lock_probs"] = [float(lock_probs[i]) if i < n_h else 0.0 for i in range(len(obs.get("heroes", [])))]
             else:
                 print(f"  --- [输出层·动作/选项概率全表] (共 {n_act} 个合法动作) ---")
                 act_descs = labels.get("action_descs") or []
@@ -434,16 +623,105 @@ def run_advisor(args: argparse.Namespace) -> None:
                         f"{kname}({src_tok}->{tgt_tok}) | {desc}{prev_txt}{marker}"
                     )
                 if rows:
-                    top_p, _, _, _, _, _, top_desc = rows[0]
+                    top_p, top_idx, _, _, _, top_act, top_desc = rows[0]
                     hud_detail = f"TOP1 ({top_p*100:.1f}%): {top_desc}"
-                    if len(rows) >= 2:
+                    if enc.phase_id == PHASE_TO_ID["EQUIP_PHASE"]:
+                        hud_guide["options"] = []
+                        equip_choices = [
+                            (prob, int(act.get("src_idx", -1)), int(act.get("tgt_idx", -1)), desc)
+                            for prob, _, _, _, _, act, desc in rows
+                            if int(act.get("kind", -1)) == 5
+                        ]
+                        hud_detail = "装备建议: " + " | ".join(
+                            f"物品{bag}→英雄{hero} ({prob*100:.0f}%)"
+                            for prob, bag, hero, _ in equip_choices[:3]
+                        )
+                    if len(rows) >= 2 and enc.phase_id != PHASE_TO_ID["EQUIP_PHASE"]:
                         hud_detail += f"  |  #2 ({rows[1][0]*100:.1f}%): {rows[1][6]}"
+                    if enc.phase_id == PHASE_TO_ID["TARGETING"]:
+                        hud_guide["target"] = {
+                            "kind": int(top_act.get("kind", -1)),
+                            "src_type": int(top_act.get("src_type", 0)),
+                            "src_idx": int(top_act.get("src_idx", -1)),
+                            "tgt_type": int(top_act.get("tgt_type", 0)),
+                            "tgt_idx": int(top_act.get("tgt_idx", -1)),
+                            "prob": float(top_p),
+                            "label": top_desc[:48],
+                        }
+                    if enc.phase_id in (PHASE_TO_ID["LEVEL_END_HERO"], PHASE_TO_ID["LEVEL_END_ITEM"], PHASE_TO_ID["PARTY_SELECT"]):
+                        for prob, _, _, _, _, act, desc in rows:
+                            if int(act.get("kind", -1)) in (3, 4):
+                                hud_guide["options"].append({"idx": int(act.get("src_idx", -1)), "prob": float(prob), "label": desc[:32]})
+                                if len(hud_guide["options"]) >= 5:
+                                    break
+                    elif enc.phase_id == PHASE_TO_ID["EQUIP_PHASE"]:
+                        assignments = []
+                        for prob, _, _, _, _, act, desc in rows:
+                            if int(act.get("kind", -1)) == 5 and int(act.get("src_type", -1)) == 3:
+                                assignments.append({
+                                    "bag_idx": int(act.get("src_idx", -1)),
+                                    "hero_idx": int(act.get("tgt_idx", -1)),
+                                    "prob": float(prob),
+                                    "label": desc[:32],
+                                })
+                        hud_guide["equip"] = {"assignments": assignments[:8]}
 
             if args.raw_json:
                 print("  --- [RAW OBS JSON] ---")
                 print("  " + json.dumps(obs, ensure_ascii=False, separators=(",", ":")))
 
-            send_hud(proc, hud_status, hud_detail)
+            send_hud(proc, hud_status, hud_detail, hud_guide)
+            if ext_hud is not None:
+                gui_lines: list[str] = []
+                if enc.phase_id == ROLLING_ID:
+                    gui_lines.append(f"停骰概率: {stop_prob*100:.1f}% (logit={stop_logit:+.3f})")
+                    gui_lines.append("")
+                    for i in range(n_h):
+                        hn = labels.get("hero_names", [])[i] if i < len(labels.get("hero_names", [])) else f"H{i}"
+                        hs = labels.get("hero_sides", [])[i] if i < len(labels.get("hero_sides", [])) else ""
+                        lp = lock_probs[i] if i < len(lock_probs) else 0.0
+                        rec = "锁" if lp >= 0.5 else "重掷"
+                        gui_lines.append(f"  {hn} [{rec} {lp*100:4.1f}%] | {hs}")
+                else:
+                    for rank, (prob, idx, raw_l, pr, tot_l, act, desc) in enumerate(rows[:10], 1):
+                        gui_lines.append(f"#{rank:2d} {prob*100:5.1f}% | {desc}")
+                ext_hud.update(hud_status, hud_detail, gui_lines)
+
+            # 发送最优动作给 Java 端（仅当游戏内 F9 开启 AI 接管时才会执行）
+            if enc.phase_id == ROLLING_ID:
+                send_act(proc, {
+                    "phase": "ROLLING",
+                    "stop": int(stop_prob >= 0.5),
+                    "locks": hud_guide.get("locks", []),
+                })
+            elif n_act > 0:
+                best_idx = max(range(len(act_probs)), key=act_probs.__getitem__)
+                best_act = obs["actions"][best_idx]
+                if enc.phase_id == PHASE_TO_ID["TARGETING"]:
+                    send_act(proc, {
+                        "phase": "TARGETING",
+                        "kind": int(best_act.get("kind", -1)),
+                        "src_type": int(best_act.get("src_type", 0)),
+                        "src_idx": int(best_act.get("src_idx", -1)),
+                        "tgt_type": int(best_act.get("tgt_type", 0)),
+                        "tgt_idx": int(best_act.get("tgt_idx", -1)),
+                    })
+                elif enc.phase_id == PHASE_TO_ID["EQUIP_PHASE"]:
+                    send_act(proc, {
+                        "phase": "EQUIP_PHASE",
+                        "kind": int(best_act.get("kind", 6)),
+                        "src_idx": int(best_act.get("src_idx", -1)),
+                        "tgt_idx": int(best_act.get("tgt_idx", -1)),
+                    })
+                elif enc.phase_id in (
+                    PHASE_TO_ID["LEVEL_END_HERO"],
+                    PHASE_TO_ID["LEVEL_END_ITEM"],
+                    PHASE_TO_ID["PARTY_SELECT"],
+                ):
+                    send_act(proc, {
+                        "phase": phase,
+                        "opt_idx": int(best_act.get("src_idx", 0)),
+                    })
 
             if log_fp is not None:
                 rec = {
@@ -492,12 +770,16 @@ def run_advisor(args: argparse.Namespace) -> None:
 
 def main() -> None:
     p = argparse.ArgumentParser(description="SND-Net 真实游戏实机监听与输入/输出层分析工具")
-    p.add_argument("--ckpt", type=str, default="", help="模型 .pt 路径（留空则自动选用最新 checkpoint）")
+    p.add_argument("--ckpt", type=str, default="", help="模型 .pt 路径；也可用 --curriculum-update 指定课程检查点")
+    p.add_argument("--curriculum-update", type=int, default=None, help="加载 curriculum 目录下 snd_net_u<update>.pt")
+    p.add_argument("--curriculum-dir", type=str, default=str(DEFAULT_DATA_ROOT / "checkpoints" / "curriculum"), help="课程检查点目录")
     p.add_argument("--preset", choices=["cpu_test", "rtx4060"], default="rtx4060")
     p.add_argument("--snd-dir", type=str, default="", help="snd 游戏目录（默认读取 SND_GAME_DIR 或 ./snd）")
     p.add_argument("--cpu", action="store_true", help="强制使用 CPU 推理")
     p.add_argument("--raw-json", action="store_true", help="在命令行同时打印完整原始 obs JSON 字符串")
     p.add_argument("--save-log", action="store_true", help="可选：额外将原始 JSONL 落盘到 logs/")
+    p.add_argument("--auto", action="store_true", help="启动即开启 AI 自动接管（游戏内按 F9 可随时切换）")
+    p.add_argument("--no-window", action="store_true", help="不弹出外置 tkinter 建议窗口，仅在终端输出")
     args = p.parse_args()
     run_advisor(args)
 

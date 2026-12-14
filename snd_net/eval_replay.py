@@ -156,6 +156,60 @@ def _hero_side_desc(
     return clean_tag(raw or "?")
 
 
+
+def evaluate_fixed_seeds(
+    model: SNDEntityTransformer,
+    device: torch.device,
+    difficulty: int,
+    seeds: list[int],
+    max_steps: int = 10000,
+    curriculum_start_level: int = 0,
+) -> dict[str, Any]:
+    """Evaluate greedy policy on independent runs with a fixed seed list."""
+    results: list[dict[str, Any]] = []
+    was_training = model.training
+    model.eval()
+    try:
+        for seed in seeds:
+            env = SNDGymEnv(difficulty=difficulty)
+            try:
+                obs = env.reset(seed=seed, curriculum_start_level=curriculum_start_level)
+                steps = 0
+                done = False
+                info: dict[str, Any] = {}
+                while not done and steps < max_steps:
+                    enc = encode_obs(obs)
+                    with torch.no_grad():
+                        out = model(collate_obs([enc], device))
+                    if enc.phase_id == PHASE_TO_ID["ROLLING"]:
+                        lock_prob = torch.sigmoid(out["lock_logits"][0]).cpu().numpy()
+                        lock = [int(p >= 0.5 and alive) for p, alive in zip(lock_prob, enc.hero_alive_mask)]
+                        stop = int(torch.sigmoid(out["stop_logit"][0]).item() >= 0.5)
+                        obs, _reward, done, info = env.step_rolling(lock, stop)
+                    else:
+                        action = int(out["act_logits"][0].argmax().item())
+                        obs, _reward, done, info = env.step_action(action)
+                    steps += 1
+                results.append({
+                    "seed": int(seed),
+                    "done": bool(done),
+                    "victory": bool(info.get("victory", False)) if done else None,
+                    "level": int(info.get("level", obs.get("level", 1))),
+                    "steps": steps,
+                    "truncated": not done,
+                })
+            finally:
+                env.close()
+    finally:
+        if was_training:
+            model.train()
+    wins = sum(r["victory"] is True for r in results)
+    losses = sum(r["victory"] is False for r in results)
+    return {
+        "episodes": len(results), "wins": wins, "losses": losses,
+        "win_rate": wins / len(results) if results else None,
+        "results": results,
+    }
 # 使用给定模型跑完一局复盘，输出人类可读战报与原版游戏 Paste 码并保存文件
 def _format_monster_targets(m: dict[str, Any], hero_names: list[str]) -> str:
     tgts = m.get("tgt_heroes")

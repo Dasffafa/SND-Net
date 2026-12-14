@@ -57,6 +57,7 @@ import com.tann.dice.gameplay.phase.levelEndPhase.rewardPhase.decisionPhase.choi
 import com.tann.dice.gameplay.phase.levelEndPhase.rewardPhase.decisionPhase.meta.TransformPhase;
 import com.tann.dice.gameplay.progress.MasterStats;
 import com.tann.dice.gameplay.save.settings.Settings;
+import com.tann.dice.gameplay.save.settings.option.OptionLib;
 import com.tann.dice.gameplay.trigger.global.heroLevelupAffect.HeroGenType;
 import com.tann.dice.platform.control.Control;
 import com.tann.dice.platform.control.desktop.ItchControl;
@@ -176,6 +177,7 @@ public class HeadlessBattleController {
         setupJson.invoke(main);
         main.masterStats.init();
         main.masterStats.getUnlockManager().unlockAll();
+        OptionLib.AUTO_FLEE.setValue(true, false);
 
         initialized = true;
     }
@@ -280,6 +282,46 @@ public class HeadlessBattleController {
         Party party = Party.generate(0, HeroGenType.Normal, layout, new ArrayList<>());
         this.ctx = cfg.makeContext(null, party);
         startCurrentLevelBattle();
+    }
+    public void startCurriculumRun(int difficultyIdx, PartyLayoutType layout, int startLevel, long seed) {
+        if (startLevel < 1 || startLevel % 4 != 3) {
+            throw new IllegalArgumentException("curriculum start level must be 4n-1");
+        }
+        this.pendingChoices.clear();
+        this.usedHeroesThisTurn.clear();
+        this.lastCantripEvents.clear();
+        this.runEnded = false;
+        this.runVictory = false;
+
+        Party party = Party.generate(0, HeroGenType.Normal, layout, new ArrayList<>());
+        this.ctx = Mode.CLASSIC.getConfigs().get(difficultyIdx).makeContext(null, party);
+
+        // Script wins before the requested pair to build a legal campaign state.
+        // Their actions and outcomes are excluded from the policy trajectory.
+        while (ctx.getCurrentLevelNumber() < startLevel) {
+            Phase next = ctx.onWinLevel();
+            if (next instanceof RunEndPhase) {
+                throw new IllegalArgumentException("curriculum start level exceeds run length");
+            }
+            List<Phase> levelPhases = new ArrayList<>();
+            ctx.addPhasesFromCurrentLevel(levelPhases);
+            for (Phase phase : levelPhases) {
+                collectChoicePhases(phase);
+            }
+            // 到达起始关时，该关的战前升级/物品/配装必须由策略亲自决定。
+            if (ctx.getCurrentLevelNumber() >= startLevel) {
+                break;
+            }
+            while (!pendingChoices.isEmpty()) {
+                Choosable chosen = chooseOptionRaw(0);
+                if (chosen instanceof Item) {
+                    autoEquipBestHero((Item) chosen);
+                }
+            }
+        }
+        if (pendingChoices.isEmpty()) {
+            startCurrentLevelBattle();
+        }
     }
 
     public void loadFromContext(DungeonContext loadedCtx) {

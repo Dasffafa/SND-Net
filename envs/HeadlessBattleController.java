@@ -1046,6 +1046,64 @@ public class HeadlessBattleController {
         return delta;
     }
 
+    /**
+     * Computes only the changed die sides and max-HP delta if {@code item} is equipped on {@code hero}
+     * (zero side-effect on hero state). Unchanged side slots are left null to avoid signal dilution.
+     */
+    public Eff[] evaluateEquipChangedSides(Hero hero, Item item, int[] outMaxHpDelta) {
+        Eff[] changed = new Eff[6];
+        if (outMaxHpDelta != null && outMaxHpDelta.length > 0) outMaxHpDelta[0] = 0;
+        if (hero == null || item == null || !item.canEquip(hero)) return changed;
+        List<Item> existing = new ArrayList<>(hero.getItems());
+        int slots = hero.getNumberItemSlots();
+        if (slots <= 0) return changed;
+
+        List<com.tann.dice.gameplay.trigger.global.Global> modGlobals = ctx != null ? ctx.getModifierGlobalsIncludingLinked() : new ArrayList<>();
+        EntState beforeState = new EntState(hero, null, modGlobals);
+        List<EntSideState> beforeSides = beforeState.getAllSideStates();
+        int beforeHp = beforeState.getMaxHp();
+
+        Item replaced = null;
+        int targetSlot = existing.size() < slots ? existing.size() : 0;
+        if (targetSlot < existing.size()) {
+            replaced = existing.get(targetSlot);
+        }
+        hero.addItem(item, targetSlot);
+        hero.getBlankState();
+        EntState afterState = new EntState(hero, null, modGlobals);
+        List<EntSideState> afterSides = afterState.getAllSideStates();
+        int afterHp = afterState.getMaxHp();
+
+        hero.removeItem(item);
+        if (replaced != null) {
+            hero.addItem(replaced, targetSlot);
+        }
+        hero.getBlankState();
+
+        if (outMaxHpDelta != null && outMaxHpDelta.length > 0) {
+            outMaxHpDelta[0] = afterHp - beforeHp;
+        }
+        int n = Math.min(6, Math.min(beforeSides.size(), afterSides.size()));
+        for (int i = 0; i < n; i++) {
+            Eff bEff = beforeSides.get(i).getCalculatedEffect();
+            Eff aEff = afterSides.get(i).getCalculatedEffect();
+            if (!effStructEquals(bEff, aEff)) {
+                changed[i] = aEff;
+            }
+        }
+        return changed;
+    }
+
+    private static boolean effStructEquals(Eff a, Eff b) {
+        if (a == b) return true;
+        if (a == null || b == null) return false;
+        if (a.getType() != b.getType()) return false;
+        if (a.getValue() != b.getValue()) return false;
+        if (a.isFriendly() != b.isFriendly()) return false;
+        if (a.getTargetingType() != b.getTargetingType()) return false;
+        return a.getKeywords().equals(b.getKeywords());
+    }
+
     public void autoEquipBestHero(Item item) {
         Hero bestHero = null;
         float bestScore = Float.NEGATIVE_INFINITY;

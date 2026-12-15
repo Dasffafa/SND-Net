@@ -48,11 +48,15 @@ class SNDGymEnv:
         self._step_count = 0
         self.proc: subprocess.Popen[str] | None = None
         hello = self._start_proc()
-        self.meta: dict[str, int] = {
+        self.meta: dict[str, Any] = {
             "num_eff_types": int(hello["num_eff_types"]),
             "num_keywords": int(hello["num_keywords"]),
             "num_hero_cols": int(hello["num_hero_cols"]),
             "num_ent_sizes": int(hello["num_ent_sizes"]),
+            "num_cond_reqs": int(hello.get("num_cond_reqs", 64)),
+            "num_bonus_types": int(hello.get("num_bonus_types", 32)),
+            "num_allow_types": int(hello.get("num_allow_types", 32)),
+            "kw_specs": hello.get("kw_specs", []),
         }
         self.eff_names: list[str] = list(hello.get("eff_names", []))
 

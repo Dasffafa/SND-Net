@@ -23,7 +23,11 @@ import com.tann.dice.gameplay.context.config.ContextConfig;
 import com.tann.dice.gameplay.effect.eff.Eff;
 import com.tann.dice.gameplay.effect.eff.EffType;
 import com.tann.dice.gameplay.effect.eff.TargetingType;
+import com.tann.dice.gameplay.effect.eff.conditionalBonus.ConditionalBonus;
+import com.tann.dice.gameplay.effect.eff.conditionalBonus.ConditionalBonusType;
+import com.tann.dice.gameplay.effect.eff.conditionalBonus.conditionalRequirement.ConditionalRequirement;
 import com.tann.dice.gameplay.effect.eff.keyword.Keyword;
+import com.tann.dice.gameplay.effect.eff.keyword.KeywordAllowType;
 import com.tann.dice.gameplay.effect.targetable.Targetable;
 import com.tann.dice.gameplay.effect.targetable.ability.Ability;
 import com.tann.dice.gameplay.effect.targetable.ability.spell.Spell;
@@ -37,6 +41,11 @@ import com.tann.dice.gameplay.fightLog.command.Command;
 import com.tann.dice.gameplay.fightLog.command.EndTurnCommand;
 import com.tann.dice.gameplay.fightLog.command.TargetableCommand;
 import com.tann.dice.gameplay.modifier.Modifier;
+import com.tann.dice.gameplay.trigger.personal.Personal;
+import com.tann.dice.gameplay.trigger.personal.affectSideModular.AffectSides;
+import com.tann.dice.gameplay.trigger.personal.affectSideModular.condition.AffectSideCondition;
+import com.tann.dice.gameplay.trigger.personal.affectSideModular.condition.SpecificSidesCondition;
+import com.tann.dice.gameplay.trigger.personal.affectSideModular.condition.SpecificSidesType;
 import com.tann.dice.gameplay.mode.Mode;
 import com.tann.dice.gameplay.phase.levelEndPhase.rewardPhase.decisionPhase.choice.choosable.Choosable;
 import com.tann.dice.gameplay.phase.levelEndPhase.rewardPhase.decisionPhase.choice.choosable.ChoosableType;
@@ -276,11 +285,69 @@ public class HeadlessGymServer {
             eb.append(',').append(jsonStr(bn));
         }
         eb.append(']');
+
+        // 导出 191 个 Keyword 的静态原语拆解表：
+        // [cond_id, bonus_type_id, bonus_amount, tgt_req_id, allow_type_id, double_act, meta1_id, meta2_id, inflict_id, group_id]
+        Keyword[] kws = Keyword.values();
+        java.util.Map<String, Integer> condReqIds = new java.util.LinkedHashMap<>();
+        java.lang.reflect.Field meta2Field = null;
+        try {
+            meta2Field = Keyword.class.getDeclaredField("metaKeyword2");
+            meta2Field.setAccessible(true);
+        } catch (Throwable ignored) {}
+        StringBuilder kwb = new StringBuilder();
+        kwb.append('[');
+        for (int i = 0; i < kws.length; i++) {
+            if (i > 0) kwb.append(',');
+            Keyword k = kws[i];
+            ConditionalBonus cb = k.getConditionalBonus();
+            int condId = 0;
+            int bonusTypeId = 0;
+            int bonusAmt = 0;
+            if (cb != null) {
+                if (cb.requirement != null) {
+                    String cname = cb.requirement.getClass().getName();
+                    condId = condReqIds.computeIfAbsent(cname, ignoredKey -> condReqIds.size() + 1);
+                }
+                if (cb.bonusType != null) {
+                    bonusTypeId = cb.bonusType.ordinal() + 1;
+                }
+                bonusAmt = cb.bonusAmount;
+            }
+            ConditionalRequirement tr = k.getTargetingConditionalRequirement();
+            int tgtReqId = 0;
+            if (tr != null) {
+                String tname = tr.getClass().getName();
+                tgtReqId = condReqIds.computeIfAbsent(tname, ignoredKey -> condReqIds.size() + 1);
+            }
+            int allowTypeId = k.getAllowType() != null ? k.getAllowType().ordinal() + 1 : 0;
+            int doubleAct = k.isDoubleAct() ? 1 : 0;
+            int meta1Id = k.getMetaKeyword() != null ? k.getMetaKeyword().ordinal() + 1 : 0;
+            int meta2Id = 0;
+            if (meta2Field != null) {
+                try {
+                    Keyword m2 = (Keyword) meta2Field.get(k);
+                    if (m2 != null) meta2Id = m2.ordinal() + 1;
+                } catch (Throwable ignored) {}
+            }
+            int inflictId = k.getInflict() != null ? k.getInflict().ordinal() + 1 : 0;
+            int groupId = k.getGroupAct() != null ? k.getGroupAct().ordinal() + 1 : 0;
+            kwb.append('[').append(condId).append(',').append(bonusTypeId).append(',').append(bonusAmt)
+                    .append(',').append(tgtReqId).append(',').append(allowTypeId).append(',').append(doubleAct)
+                    .append(',').append(meta1Id).append(',').append(meta2Id).append(',').append(inflictId)
+                    .append(',').append(groupId).append(']');
+        }
+        kwb.append(']');
+
         return "{\"ok\":true"
                 + ",\"num_eff_types\":" + (ets.length + BLANK_SUBTYPE_NAMES.length)
-                + ",\"num_keywords\":" + Keyword.values().length
+                + ",\"num_keywords\":" + kws.length
                 + ",\"num_hero_cols\":" + HeroCol.values().length
                 + ",\"num_ent_sizes\":" + EntSize.values().length
+                + ",\"num_cond_reqs\":" + condReqIds.size()
+                + ",\"num_bonus_types\":" + ConditionalBonusType.values().length
+                + ",\"num_allow_types\":" + KeywordAllowType.values().length
+                + ",\"kw_specs\":" + kwb
                 + ",\"eff_names\":" + eb
                 + "}";
     }
@@ -2062,6 +2129,32 @@ public class HeadlessGymServer {
         }
     }
 
+    private static int[] extractItemModSideMask(Choosable c) {
+        int[] mask = new int[6];
+        if (!(c instanceof Item)) return mask;
+        for (Personal p : ((Item) c).getPersonals()) {
+            if (p instanceof AffectSides) {
+                AffectSides as = (AffectSides) p;
+                boolean hasSpecific = false;
+                for (AffectSideCondition cond : as.getConditions()) {
+                    if (cond instanceof SpecificSidesCondition) {
+                        hasSpecific = true;
+                        SpecificSidesType sst = ((SpecificSidesCondition) cond).specificSidesType;
+                        if (sst != null && sst.sideIndices != null) {
+                            for (int idx : sst.sideIndices) {
+                                if (idx >= 0 && idx < 6) mask[idx] = 1;
+                            }
+                        }
+                    }
+                }
+                if (!hasSpecific) {
+                    java.util.Arrays.fill(mask, 1);
+                }
+            }
+        }
+        return mask;
+    }
+
     private void appendOptionDetailJson(StringBuilder sb, Choosable c) {
         ChoosableType ct = c.getType();
         int ctOrd = ct != null ? ct.ordinal() : -1;
@@ -2093,6 +2186,14 @@ public class HeadlessGymServer {
         sb.append(",\"is_potion\":").append(isPotion);
         sb.append(",\"mod_tier\":").append(modTier);
         sb.append(",\"max_hp\":").append(heroMaxHp);
+
+        int[] modSideMask = extractItemModSideMask(c);
+        sb.append(",\"mod_side_mask\":[");
+        for (int i = 0; i < 6; i++) {
+            if (i > 0) sb.append(',');
+            sb.append(modSideMask[i]);
+        }
+        sb.append(']');
 
         sb.append(",\"sides\":[");
         if (heroSides != null) {

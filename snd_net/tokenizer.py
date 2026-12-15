@@ -124,6 +124,7 @@ class EncodedObs:
     opt_hero_tok: np.ndarray    # [T] token index of hero if EQUIP_ITEM else 0
     opt_detail_scalars: np.ndarray  # [T, NUM_OPT_DETAIL_SCALARS]
     opt_ctype: np.ndarray           # [T]
+    opt_mod_side_mask: np.ndarray   # [T, 6] float32 (which hero sides this item modifies)
     opt_sides_t: np.ndarray         # [T, 6]
     opt_sides_v: np.ndarray         # [T, 6]
     opt_sides_fr: np.ndarray        # [T, 6]
@@ -428,6 +429,7 @@ def encode_obs(obs: dict[str, Any]) -> EncodedObs:
     opt_hero_tok = np.zeros(T, dtype=np.int64)
     opt_detail_scalars = np.zeros((T, NUM_OPT_DETAIL_SCALARS), dtype=np.float32)
     opt_ctype = np.zeros(T, dtype=np.int64)
+    opt_mod_side_mask = np.zeros((T, MAX_SIDES), dtype=np.float32)
     opt_sides_t = np.zeros((T, MAX_SIDES), dtype=np.int64)
     opt_sides_v = np.zeros((T, MAX_SIDES), dtype=np.float32)
     opt_sides_fr = np.zeros((T, MAX_SIDES), dtype=np.int64)
@@ -468,14 +470,19 @@ def encode_obs(obs: dict[str, Any]) -> EncodedObs:
         opt_ab = o.get("ab")
         opt_detail_scalars[ti, 0] = float(o.get("is_potion", 0))
         opt_detail_scalars[ti, 1] = norm_lin(float(o.get("mod_tier", 0.0)), 5.0, -15.0, 15.0)
-        opt_detail_scalars[ti, 2] = norm_lin(float(o.get("max_hp", 0)), 10.0, 0.0, 40.0)
+        opt_detail_scalars[ti, 2] = norm_lin(float(o.get("max_hp", 0)), 10.0, -20.0, 40.0)
         opt_detail_scalars[ti, 3] = 1.0 if opt_sides else 0.0
         opt_detail_scalars[ti, 4] = 1.0 if opt_ab else 0.0
         sub_c = o.get("sub_counts") or []
         for sc_i in range(min(9, len(sub_c))):
             val_sc = float(sub_c[sc_i])
             opt_detail_scalars[ti, 5 + sc_i] = norm_lin(val_sc, 5.0, 0.0, 20.0) if sc_i < 7 else val_sc
+        msm = o.get("mod_side_mask") or ()
+        for ms_i in range(min(MAX_SIDES, len(msm))):
+            opt_mod_side_mask[ti, ms_i] = 1.0 if float(msm[ms_i]) > 0.0 else 0.0
         for s_i, s in enumerate(opt_sides[:MAX_SIDES]):
+            if not s:
+                continue
             st, sv, sfr, stgt = _fill_eff(s, opt_sides_kw[ti, s_i], opt_sides_kw_mask[ti, s_i])
             opt_sides_t[ti, s_i] = st + 1
             opt_sides_v[ti, s_i] = sv
@@ -615,6 +622,7 @@ def encode_obs(obs: dict[str, Any]) -> EncodedObs:
         opt_hero_tok=opt_hero_tok,
         opt_detail_scalars=opt_detail_scalars,
         opt_ctype=opt_ctype,
+        opt_mod_side_mask=opt_mod_side_mask,
         opt_sides_t=opt_sides_t,
         opt_sides_v=opt_sides_v,
         opt_sides_fr=opt_sides_fr,
@@ -737,6 +745,7 @@ def collate_obs(batch: list[EncodedObs], device: torch.device) -> dict[str, torc
         "opt_hero_tok": pad_tok([o.opt_hero_tok for o in batch], np.int64),
         "opt_detail_scalars": pad_tok([o.opt_detail_scalars for o in batch], np.float32),
         "opt_ctype": pad_tok([o.opt_ctype for o in batch], np.int64),
+        "opt_mod_side_mask": pad_tok([o.opt_mod_side_mask for o in batch], np.float32),
         "opt_sides_t": pad_tok([o.opt_sides_t for o in batch], np.int64),
         "opt_sides_v": pad_tok([o.opt_sides_v for o in batch], np.float32),
         "opt_sides_fr": pad_tok([o.opt_sides_fr for o in batch], np.int64),

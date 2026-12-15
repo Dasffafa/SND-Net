@@ -32,39 +32,75 @@ class ModelConfig:
     num_ent_sizes: int = 8
     num_traits: int = 512
     num_modifiers: int = 512
+    num_cond_reqs: int = 64
+    num_bonus_types: int = 32
+    num_allow_types: int = 32
+    kw_specs: tuple[tuple[int, ...], ...] = ()
 
     @classmethod
-    def cpu_test(cls, meta: dict[str, int] | None = None) -> "ModelConfig":
-        cfg = cls(d_model=128, n_layers=3, n_heads=4, d_ff=512)
+    def _apply_meta(cls, cfg: "ModelConfig", meta: dict[str, object] | None) -> "ModelConfig":
         if meta:
-            cfg.num_eff_types = max(32, meta["num_eff_types"] + 2)
-            cfg.num_keywords = max(256, meta["num_keywords"] + 2)
-            cfg.num_hero_cols = max(32, meta["num_hero_cols"] + 2)
-            cfg.num_ent_sizes = max(8, meta["num_ent_sizes"] + 2)
+            cfg.num_eff_types = max(32, int(meta["num_eff_types"]) + 2)
+            cfg.num_keywords = max(256, int(meta["num_keywords"]) + 2)
+            cfg.num_hero_cols = max(32, int(meta["num_hero_cols"]) + 2)
+            cfg.num_ent_sizes = max(8, int(meta["num_ent_sizes"]) + 2)
+            cfg.num_cond_reqs = max(64, int(meta.get("num_cond_reqs", 62)) + 2)
+            cfg.num_bonus_types = max(32, int(meta.get("num_bonus_types", 30)) + 2)
+            cfg.num_allow_types = max(32, int(meta.get("num_allow_types", 30)) + 2)
+            raw_specs = meta.get("kw_specs") or ()
+            cfg.kw_specs = tuple(tuple(int(x) for x in row) for row in raw_specs)
         return cfg
 
     @classmethod
-    def rtx4060(cls, meta: dict[str, int] | None = None) -> "ModelConfig":
-        cfg = cls(d_model=192, n_layers=4, n_heads=6, d_ff=768)
-        if meta:
-            cfg.num_eff_types = max(32, meta["num_eff_types"] + 2)
-            cfg.num_keywords = max(256, meta["num_keywords"] + 2)
-            cfg.num_hero_cols = max(32, meta["num_hero_cols"] + 2)
-            cfg.num_ent_sizes = max(8, meta["num_ent_sizes"] + 2)
-        return cfg
+    def cpu_test(cls, meta: dict[str, object] | None = None) -> "ModelConfig":
+        return cls._apply_meta(cls(d_model=128, n_layers=3, n_heads=4, d_ff=512), meta)
+
+    @classmethod
+    def rtx4060(cls, meta: dict[str, object] | None = None) -> "ModelConfig":
+        return cls._apply_meta(cls(d_model=192, n_layers=4, n_heads=6, d_ff=768), meta)
 
 
-# 共享效果编码器：将任意骰面/意图/法术拆解为 (类型 + 关键词池化 + 友方极性 + 目标范围 + 线性截断数值)
+# 共享效果编码器：将任意骰面/意图/法术拆解为 (类型 + 原语组合关键词池化 + 友方极性 + 目标范围 + 线性截断数值)
 class EffEncoder(nn.Module):
-    """Encodes an Eff (EffType + value + pooled Keywords + friendly + targetingType) into d_model."""
+    """Encodes an Eff (EffType + value + decomposed Keywords + friendly + targetingType) into d_model."""
 
     def __init__(self, cfg: ModelConfig) -> None:
         super().__init__()
-        self.eff_emb = nn.Embedding(cfg.num_eff_types, cfg.d_model // 2, padding_idx=0)
-        self.kw_emb = nn.Embedding(cfg.num_keywords, cfg.d_model // 2, padding_idx=0)
+        dk = cfg.d_model // 2
+        self.eff_emb = nn.Embedding(cfg.num_eff_types, dk, padding_idx=0)
+        self.kw_emb = nn.Embedding(cfg.num_keywords, dk, padding_idx=0)
+        self.kw_cond_emb = nn.Embedding(cfg.num_cond_reqs, dk // 2, padding_idx=0)
+        self.kw_bonus_emb = nn.Embedding(cfg.num_bonus_types, dk // 2, padding_idx=0)
+        self.kw_allow_emb = nn.Embedding(cfg.num_allow_types, dk // 4, padding_idx=0)
+        prim_dim = (dk // 2) + (dk // 2) + 1 + (dk // 2) + (dk // 4) + 1 + dk * 3
+        self.kw_meta_proj = nn.Linear(prim_dim, dk)
         self.fr_emb = nn.Embedding(2, cfg.d_model // 8)
         self.tgt_emb = nn.Embedding(16, cfg.d_model // 8, padding_idx=0)
         self.proj = nn.Linear(cfg.d_model + 1 + 2 * (cfg.d_model // 8), cfg.d_model)
+
+        kw_table = torch.zeros(cfg.num_keywords, 10, dtype=torch.long)
+        for i, row in enumerate(cfg.kw_specs):
+            if i + 1 < cfg.num_keywords and len(row) == 10:
+                kw_table[i + 1] = torch.tensor(row, dtype=torch.long)
+        self.register_buffer("kw_meta_table", kw_table)
+
+    def kw_table(self) -> torch.Tensor:
+        """Compute composed keyword embedding table [num_keywords, d_model // 2]."""
+        t = self.kw_meta_table
+        cond_e = self.kw_cond_emb(t[:, 0])
+        bonus_e = self.kw_bonus_emb(t[:, 1])
+        bonus_amt = (t[:, 2].float() / 5.0).clamp(-4.0, 4.0).unsqueeze(-1)
+        tgt_req_e = self.kw_cond_emb(t[:, 3])
+        allow_e = self.kw_allow_emb(t[:, 4])
+        double_act = t[:, 5].float().unsqueeze(-1)
+        meta_e = self.kw_emb(t[:, 6]) + self.kw_emb(t[:, 7])
+        inflict_e = self.kw_emb(t[:, 8])
+        group_e = self.kw_emb(t[:, 9])
+        prim = torch.cat([cond_e, bonus_e, bonus_amt, tgt_req_e, allow_e, double_act, meta_e, inflict_e, group_e], dim=-1)
+        composed = self.kw_emb.weight + F.gelu(self.kw_meta_proj(prim))
+        composed = composed.clone()
+        composed[0] = 0.0
+        return composed
 
     def forward(
         self,
@@ -76,7 +112,7 @@ class EffEncoder(nn.Module):
         eff_tgt: torch.Tensor | None = None,
     ) -> torch.Tensor:
         te = self.eff_emb(eff_t)
-        ke = self.kw_emb(kw)
+        ke = F.embedding(kw, self.kw_table(), padding_idx=0)
         denom = kw_mask.sum(dim=-1, keepdim=True).clamp(min=1).to(ke.dtype)
         ke_pool = (ke * kw_mask.unsqueeze(-1)).sum(dim=-2) / denom
         if eff_fr is None:
@@ -161,6 +197,8 @@ class SNDEntityTransformer(nn.Module):
         self.opt_detail_out = nn.Linear(d, d)
         nn.init.zeros_(self.opt_detail_out.weight)
         nn.init.zeros_(self.opt_detail_out.bias)
+        self.opt_mod_mask_proj = nn.Linear(6, d)
+        self.opt_target_sides_proj = nn.Linear(d, d)
 
         # Transformer trunk
         self.blocks = nn.ModuleList(
@@ -179,6 +217,7 @@ class SNDEntityTransformer(nn.Module):
         self.face_prior_alpha = nn.Parameter(torch.tensor(1.0))
         self.roll_tau_raw = nn.Parameter(torch.tensor(1.0))
         self.roll_beta_raw = nn.Parameter(torch.tensor(1.0))
+        self.roll_stop_margin = nn.Parameter(torch.tensor(0.3))
         self.roll_stop_res = nn.Linear(d, 1)
         self.roll_lock_res = nn.Linear(d, 1)
         nn.init.zeros_(self.roll_stop_res.weight)
@@ -201,6 +240,7 @@ class SNDEntityTransformer(nn.Module):
         self.pwin_head = nn.Linear(d, 1)
         self.levels_left_head = nn.Linear(d, 1)
         self.non_perma_death_head = nn.Linear(d, 1)
+        self.side_val_aux_head = nn.Linear(d, 1)
 
     def _pool_traits(self, traits: torch.Tensor, trait_vals: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
         te = self.trait_emb(traits)
@@ -306,7 +346,13 @@ class SNDEntityTransformer(nn.Module):
         o_tok = F.gelu(self.opt_proj(opt_in))
         opt_h_idx = batch["opt_hero_tok"].unsqueeze(-1).expand(-1, -1, d)
         opt_h = torch.gather(h_tok, 1, opt_h_idx) * (batch["opt_hero_tok"] > 0).unsqueeze(-1)
-        o_tok = o_tok + opt_h
+        opt_h_sides = torch.gather(
+            side_proj_out, 1, batch["opt_hero_tok"].view(B, T, 1, 1).expand(-1, -1, 6, d)
+        ) * (batch["opt_hero_tok"] > 0).view(B, T, 1, 1)
+        m_mask = batch["opt_mod_side_mask"].unsqueeze(-1)
+        m_denom = m_mask.sum(dim=2).clamp(min=1.0)
+        opt_target_sides = ((opt_h_sides * m_mask).sum(dim=2) / m_denom) * m_mask.any(dim=2)
+        o_tok = o_tok + opt_h + self.opt_mod_mask_proj(batch["opt_mod_side_mask"]) + self.opt_target_sides_proj(opt_target_sides)
         opt_side_enc = self.eff_enc(
             batch["opt_sides_t"],
             batch["opt_sides_v"],
@@ -323,9 +369,12 @@ class SNDEntityTransformer(nn.Module):
             [opt_side_enc, self.side_pos_emb(opt_side_idx), self.up_flag_emb(opt_up_zero), self.eff_enc.eff_emb(opt_orig_zero_t), opt_orig_zero_v],
             dim=-1,
         )
-        opt_sides_pool = F.gelu(self.side_proj(opt_side_feat)).mean(dim=2) * batch["opt_detail_scalars"][:, :, 3:4]
+        opt_side_proj = F.gelu(self.side_proj(opt_side_feat))
+        opt_side_mask = (batch["opt_sides_t"] > 0).unsqueeze(-1)
+        opt_side_denom = opt_side_mask.sum(dim=2).clamp(min=1).to(opt_side_proj.dtype)
+        opt_sides_pool = ((opt_side_proj * opt_side_mask).sum(dim=2) / opt_side_denom) * opt_side_mask.any(dim=2)
         opt_traits_pool = self._pool_traits(batch["opt_traits"], batch["opt_trait_vals"], batch["opt_trait_mask"])
-        opt_kw_e = self.eff_enc.kw_emb(batch["opt_kw"])
+        opt_kw_e = F.embedding(batch["opt_kw"], self.eff_enc.kw_table(), padding_idx=0)
         opt_kw_m = batch["opt_kw_mask"].unsqueeze(-1)
         opt_kw_pool = (opt_kw_e * opt_kw_m).sum(dim=-2) / opt_kw_m.sum(dim=-2).clamp(min=1).to(opt_kw_e.dtype)
         opt_mod_e = self.mod_emb(batch["opt_mods"])
@@ -394,7 +443,7 @@ class SNDEntityTransformer(nn.Module):
         beta = F.softplus(self.roll_beta_raw) + 0.1
         lock_logits = tau * (q_cur - v_reroll) + self.roll_lock_res(h_feats).squeeze(-1)  # [B, max_H]
         reroll_gain = (F.relu(v_reroll - q_cur) * batch["hero_alive_mask"].float()).sum(dim=-1)  # [B]
-        stop_logit = self.roll_stop_res(g_out).squeeze(-1) - beta * reroll_gain  # [B]
+        stop_logit = self.roll_stop_res(g_out).squeeze(-1) + beta * (self.roll_stop_margin - reroll_gain)  # [B]
 
         # 输出头 B：指针动作打分（USE_DIE 注入当前朝上面向量 + 多目标聚合 + 物品先验残差）与非法动作掩码
         _, A, K = batch["act_tgt_toks"].shape
@@ -421,4 +470,5 @@ class SNDEntityTransformer(nn.Module):
             "pwin_logit": self.pwin_head(g_out).squeeze(-1),
             "levels_left": self.levels_left_head(g_out).squeeze(-1),
             "non_perma_death": torch.sigmoid(self.non_perma_death_head(g_out).squeeze(-1)),
+            "side_val_pred": self.side_val_aux_head(side_proj_out).squeeze(-1),
         }

@@ -32,7 +32,7 @@ from snd_net.eval_replay import (
     evaluate_fixed_seeds,
 )
 from snd_net.model import ModelConfig, SNDEntityTransformer
-from snd_net.tokenizer import EncodedObs, PHASE_TO_ID, collate_obs, encode_obs
+from snd_net.tokenizer import EncodedObs, PHASE_TO_ID, TOK_HERO, collate_obs, encode_obs
 
 
 # 单步轨迹缓存：保存送入 PPO 更新与辅助监督头所需的全部信息
@@ -54,6 +54,7 @@ class StepRecord:
     roll_stop_log_prob: float = 0.0
     roll_lock_log_probs: np.ndarray | None = None
     is_macro: bool = False
+    is_item_phase: bool = False
     is_snapshot: bool = False
     # 辅助监督目标（仅在对应局/战斗在当前 rollout 内结束时有效）
     has_ep_target: bool = False
@@ -444,9 +445,24 @@ def run_training(args: argparse.Namespace) -> None:
                         lock_dist.probs[: len(alive)].cpu().numpy().tolist(),
                     )
                 else:
-                    dist = Categorical(logits=out["act_logits"][e_i])
-                    act_idx = int(dist.sample().item())
-                    lp = float(dist.log_prob(torch.tensor(act_idx, device=device)).item())
+                    # [临时屏蔽] 战斗基线期暂停战外物品选择(LEVEL_END_ITEM)的网络前向采样，改用 act_prior 贪心托管；
+                    # EQUIP_PHASE（战前配装）与当前战斗强相关，保留正常网络采样与反向传播。
+                    if phase_cur == "LEVEL_END_ITEM":
+                        valid_idx = np.flatnonzero(enc.act_mask)
+                        if len(valid_idx) > 0:
+                            best_pos = int(np.argmax(enc.act_prior[valid_idx]))
+                            act_idx = int(valid_idx[best_pos])
+                        else:
+                            act_idx = 0
+                        lp = 0.0
+                    else:
+                        dist = Categorical(logits=out["act_logits"][e_i])
+                        act_idx = int(dist.sample().item())
+                        lp = float(dist.log_prob(torch.tensor(act_idx, device=device)).item())
+                    # --- 原物品选择/配装前向逻辑（临时注释保留） ---
+                    # dist = Categorical(logits=out["act_logits"][e_i])
+                    # act_idx = int(dist.sample().item())
+                    # lp = float(dist.log_prob(torch.tensor(act_idx, device=device)).item())
                     stop_act = 0
                     lock_sample = np.zeros(len(enc.hero_alive_mask), dtype=np.int64)
                     roll_probs = None
@@ -578,6 +594,7 @@ def run_training(args: argparse.Namespace) -> None:
                     battle_id=battle_ids[e_i],
                     level=lvl,
                     is_macro=(phase_cur in MACRO_PHASES),
+                    is_item_phase=(phase_cur == "LEVEL_END_ITEM"),
                     is_snapshot=ep_is_snapshot[e_i],
                 )
                 per_env_records[e_i].append(rec)
@@ -792,7 +809,10 @@ def run_training(args: argparse.Namespace) -> None:
                 # Non-rolling actions use categorical PPO; rolling decisions are factored below.
                 pi_loss_sum = torch.zeros((), device=device)
                 pi_factor_count = torch.zeros((), device=device)
-                non_roll = ~is_roll_t
+                # [临时屏蔽] 排除物品选择/配装阶段（is_item_phase）的策略反向传播，保留原逻辑在下方注释中
+                is_item_t = torch.tensor([records[i].is_item_phase for i in mb_idx], dtype=torch.bool, device=device)
+                # non_roll = ~is_roll_t
+                non_roll = (~is_roll_t) & (~is_item_t)
                 if non_roll.any():
                     nr_ratio = ratio[non_roll]
                     nr_adv = adv_t[non_roll]
@@ -829,7 +849,9 @@ def run_training(args: argparse.Namespace) -> None:
                 pi_loss = pi_loss_sum / pi_factor_count.clamp(min=1)
                 v_loss = 0.5 * F.mse_loss(out["value"], ret_t)
                 is_macro_t = torch.tensor([records[i].is_macro for i in mb_idx], dtype=torch.bool, device=device)
+                # ent_w = torch.where(is_macro_t, torch.full_like(ent, args.macro_ent_coef), torch.full_like(ent, args.ent_coef))
                 ent_w = torch.where(is_macro_t, torch.full_like(ent, args.macro_ent_coef), torch.full_like(ent, args.ent_coef))
+                ent_w = torch.where(is_item_t, torch.zeros_like(ent_w), ent_w)
                 weighted_ent_loss = -(ent * ent_w).mean()
 
                 # 辅助监督头损失（pwin_logit, levels_left, non_perma_death）
@@ -845,6 +867,13 @@ def run_training(args: argparse.Namespace) -> None:
                 if b_mask.any():
                     tgt_npd = torch.tensor([records[i].target_npd for i in mb_idx], dtype=torch.float32, device=device)
                     aux_loss = aux_loss + 0.1 * F.mse_loss(out["non_perma_death"][b_mask], tgt_npd[b_mask])
+
+                hero_aux_mask = batch["tok_type"] == TOK_HERO
+                if hero_aux_mask.any():
+                    aux_loss = aux_loss + 0.05 * F.mse_loss(
+                        out["side_val_pred"][hero_aux_mask],
+                        batch["hero_sides_base_val"][hero_aux_mask],
+                    )
 
                 loss = pi_loss + 0.5 * v_loss + weighted_ent_loss + aux_loss
                 optimizer.zero_grad()

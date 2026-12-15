@@ -23,10 +23,11 @@ TOK_OPTION = 5
 NUM_GLOBAL_SCALARS = 17
 NUM_HERO_SCALARS = 28
 NUM_MONSTER_SCALARS = 19
-NUM_ABILITY_SCALARS = 5
+NUM_ABILITY_SCALARS = 18
 NUM_OPTION_SCALARS = 8
 NUM_OPT_DETAIL_SCALARS = 14
 NUM_ACT_PREVIEW = 16
+NUM_TACTIC_COST_TYPES = 13
 
 MAX_SIDES = 6
 MAX_KW = 8
@@ -145,6 +146,7 @@ class EncodedObs:
     opt_ab_kw: np.ndarray           # [T, MAX_KW]
     opt_ab_kw_mask: np.ndarray      # [T, MAX_KW] bool
     opt_ab_cost: np.ndarray         # [T]
+    opt_ab_tactic_costs: np.ndarray  # [T, 1 + NUM_TACTIC_COST_TYPES]
 
     # Action rows (for TARGETING / LEVEL_END / EQUIP_ITEM)
     act_kind: np.ndarray        # [A]
@@ -405,6 +407,9 @@ def encode_obs(obs: dict[str, Any]) -> EncodedObs:
         ab_scalars[ti, 2] = is_tac
         ab_scalars[ti, 3] = float(len(cost_heroes)) / 5.0
         ab_scalars[ti, 4] = 1.0 - is_tac
+        t_costs = a.get("tactic_costs") or ()
+        for tc_i in range(min(NUM_TACTIC_COST_TYPES, len(t_costs))):
+            ab_scalars[ti, 5 + tc_i] = float(t_costs[tc_i]) / 4.0
         for ch_i, ch in enumerate(cost_heroes[:MAX_COST_HEROES]):
             if 0 <= int(ch) < n_h:
                 ab_cost_toks[ti, ch_i] = h_offset + int(ch)
@@ -450,6 +455,7 @@ def encode_obs(obs: dict[str, Any]) -> EncodedObs:
     opt_ab_kw = np.zeros((T, MAX_KW), dtype=np.int64)
     opt_ab_kw_mask = np.zeros((T, MAX_KW), dtype=bool)
     opt_ab_cost = np.zeros(T, dtype=np.float32)
+    opt_ab_tactic_costs = np.zeros((T, 1 + NUM_TACTIC_COST_TYPES), dtype=np.float32)
 
     for i, o in enumerate(options):
         ti = o_offset + i
@@ -502,6 +508,10 @@ def encode_obs(obs: dict[str, Any]) -> EncodedObs:
             opt_ab_fr[ti] = afr
             opt_ab_tgt[ti] = atgt
             opt_ab_cost[ti] = norm_lin(float(opt_ab.get("cost", 0)), 5.0, 0.0, 20.0)
+            opt_ab_tactic_costs[ti, 0] = float(opt_ab.get("is_tactic", 0))
+            o_t_costs = opt_ab.get("tactic_costs") or ()
+            for tc_i in range(min(NUM_TACTIC_COST_TYPES, len(o_t_costs))):
+                opt_ab_tactic_costs[ti, 1 + tc_i] = float(o_t_costs[tc_i]) / 4.0
 
     # 5. 编码合法动作指针 (src_tok, tgt_tok)、物品先验值与 1 步原生快照差分预览
     n_act = max(1, len(actions))
@@ -643,6 +653,7 @@ def encode_obs(obs: dict[str, Any]) -> EncodedObs:
         opt_ab_kw=opt_ab_kw,
         opt_ab_kw_mask=opt_ab_kw_mask,
         opt_ab_cost=opt_ab_cost,
+        opt_ab_tactic_costs=opt_ab_tactic_costs,
         act_kind=act_kind,
         act_src_tok=act_src_tok,
         act_src_is_hero=act_src_is_hero,
@@ -766,6 +777,7 @@ def collate_obs(batch: list[EncodedObs], device: torch.device) -> dict[str, torc
         "opt_ab_kw": pad_tok([o.opt_ab_kw for o in batch], np.int64),
         "opt_ab_kw_mask": pad_tok([o.opt_ab_kw_mask for o in batch], bool),
         "opt_ab_cost": pad_tok([o.opt_ab_cost for o in batch], np.float32),
+        "opt_ab_tactic_costs": pad_tok([o.opt_ab_tactic_costs for o in batch], np.float32),
         "act_kind": pad_1d([o.act_kind for o in batch], max_A, np.int64),
         "act_src_tok": pad_1d([o.act_src_tok for o in batch], max_A, np.int64),
         "act_src_is_hero": pad_1d([o.act_src_is_hero for o in batch], max_A, bool),

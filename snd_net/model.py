@@ -16,6 +16,7 @@ from snd_net.tokenizer import (
     NUM_MONSTER_SCALARS,
     NUM_OPTION_SCALARS,
     NUM_OPT_DETAIL_SCALARS,
+    NUM_TACTIC_COST_TYPES,
 )
 
 
@@ -192,7 +193,7 @@ class SNDEntityTransformer(nn.Module):
         self.ab_cost_heroes_proj = nn.Linear(d, d)
         self.opt_proj = nn.Linear(NUM_OPTION_SCALARS + d // 4, d)
         self.opt_ctype_emb = nn.Embedding(16, d // 4, padding_idx=0)
-        opt_detail_dim = NUM_OPT_DETAIL_SCALARS + 1 + d // 4 + d + d // 2 + d // 2 + d + d
+        opt_detail_dim = NUM_OPT_DETAIL_SCALARS + 1 + (1 + NUM_TACTIC_COST_TYPES) + d // 4 + d + d // 2 + d // 2 + d + d
         self.opt_detail_in = nn.Linear(opt_detail_dim, d)
         self.opt_detail_out = nn.Linear(d, d)
         nn.init.zeros_(self.opt_detail_out.weight)
@@ -388,6 +389,7 @@ class SNDEntityTransformer(nn.Module):
             [
                 batch["opt_detail_scalars"],
                 batch["opt_ab_cost"].unsqueeze(-1),
+                batch["opt_ab_tactic_costs"] * batch["opt_detail_scalars"][:, :, 4:5],
                 self.opt_ctype_emb(batch["opt_ctype"]),
                 opt_sides_pool,
                 opt_traits_pool,

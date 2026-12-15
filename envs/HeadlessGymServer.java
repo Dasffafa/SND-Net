@@ -33,6 +33,8 @@ import com.tann.dice.gameplay.effect.targetable.ability.Ability;
 import com.tann.dice.gameplay.effect.targetable.ability.spell.Spell;
 import com.tann.dice.gameplay.effect.targetable.ability.spell.SpellUtils;
 import com.tann.dice.gameplay.effect.targetable.ability.tactic.Tactic;
+import com.tann.dice.gameplay.effect.targetable.ability.tactic.TacticCost;
+import com.tann.dice.gameplay.effect.targetable.ability.tactic.TacticCostType;
 import com.tann.dice.gameplay.fightLog.EntSideState;
 import com.tann.dice.gameplay.fightLog.EntState;
 import com.tann.dice.gameplay.fightLog.FightLog;
@@ -1222,16 +1224,34 @@ public class HeadlessGymServer {
                 sb.append(",\"can_cast\":").append(canCast ? 1 : 0);
                 sb.append(",\"is_tactic\":").append(isTactic ? 1 : 0);
                 sb.append(",\"cost_heroes\":[");
-                if (isTactic && canCast) {
-                    List<Integer> usedIdx = ((Tactic) ab).getUsedHeroIndices(present);
-                    if (usedIdx != null) {
-                        for (int ci = 0; ci < usedIdx.size(); ci++) {
-                            if (ci > 0) sb.append(',');
-                            sb.append(usedIdx.get(ci));
+                if (isTactic) {
+                    Tactic tac = (Tactic) ab;
+                    if (canCast) {
+                        List<Integer> usedIdx = tac.getUsedHeroIndices(present);
+                        if (usedIdx != null) {
+                            for (int ci = 0; ci < usedIdx.size(); ci++) {
+                                if (ci > 0) sb.append(',');
+                                sb.append(usedIdx.get(ci));
+                            }
+                        }
+                    } else if (tac.debugGetTacticCost() != null) {
+                        List<EntState> wantHeroes = tac.debugGetTacticCost().getHeroesWhoWantToBeUsedForTactic(present);
+                        if (wantHeroes != null) {
+                            int ci = 0;
+                            for (EntState wh : wantHeroes) {
+                                int hi = heroEnts.indexOf(wh.getEnt());
+                                if (hi >= 0) {
+                                    if (ci > 0) sb.append(',');
+                                    sb.append(hi);
+                                    ci++;
+                                }
+                            }
                         }
                     }
                 }
                 sb.append(']');
+                sb.append(",\"tactic_costs\":");
+                appendTacticCostVecJson(sb, ab);
                 sb.append(",\"eff\":");
                 appendEffJson(sb, eff);
                 appendAbilityEffExtras(sb, eff);
@@ -2235,17 +2255,50 @@ public class HeadlessGymServer {
         if (!abilities.isEmpty()) {
             Ability ab = abilities.get(0);
             boolean isTactic = ab instanceof Tactic;
-            int cost = isTactic ? 0 : (ctrl.getPresent() != null ? ctrl.getPresent().getAbilityCost(ab) : 0);
-            Eff eff = ctrl.getPresent() != null ? ab.getDerivedEffects(ctrl.getPresent()) : null;
+            int cost = 0;
+            if (!isTactic) {
+                if (ctrl.getPresent() != null) {
+                    cost = ctrl.getPresent().getAbilityCost(ab);
+                } else if (ab instanceof Spell) {
+                    cost = ((Spell) ab).getBaseCost();
+                }
+            }
+            Eff eff = ctrl.getPresent() != null ? ab.getDerivedEffects(ctrl.getPresent()) : ab.getDerivedEffects();
             sb.append(",\"ab\":{\"cost\":").append(cost)
                     .append(",\"is_tactic\":").append(isTactic ? 1 : 0)
-                    .append(",\"eff\":");
+                    .append(",\"tactic_costs\":");
+            appendTacticCostVecJson(sb, ab);
+            sb.append(",\"eff\":");
             appendEffJson(sb, eff);
             appendAbilityEffExtras(sb, eff);
             sb.append('}');
         } else {
             sb.append(",\"ab\":null");
         }
+    }
+
+    private static void appendTacticCostVecJson(StringBuilder sb, Ability ab) {
+        TacticCostType[] allTypes = TacticCostType.values();
+        int[] counts = new int[allTypes.length];
+        if (ab instanceof Tactic) {
+            TacticCost tc = ((Tactic) ab).debugGetTacticCost();
+            if (tc != null) {
+                Map<TacticCostType, Integer> amts = tc.getCostAmtsUnwise();
+                if (amts != null) {
+                    for (Map.Entry<TacticCostType, Integer> e : amts.entrySet()) {
+                        if (e.getKey() != null && e.getValue() != null) {
+                            counts[e.getKey().ordinal()] = e.getValue();
+                        }
+                    }
+                }
+            }
+        }
+        sb.append('[');
+        for (int i = 0; i < counts.length; i++) {
+            if (i > 0) sb.append(',');
+            sb.append(counts[i]);
+        }
+        sb.append(']');
     }
 
     private String buildPartyLoadoutSummary() {

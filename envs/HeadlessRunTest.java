@@ -80,8 +80,8 @@ public class HeadlessRunTest {
 
                     ctrl.advanceAfterBattle();
                     while (!ctrl.isRunEnded() && ctrl.hasPendingChoices()) {
-                        List<Choosable> opts = ctrl.getPendingChoiceOptions();
-                        ctrl.chooseOption(rng.nextInt(opts.size()));
+                        List<Integer> codes = ctrl.getLegalDecisionActionCodes();
+                        ctrl.chooseOption(codes.isEmpty() ? 0 : rng.nextInt(codes.size()));
                         totalChoicesMade++;
                     }
                 }

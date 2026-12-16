@@ -33,7 +33,8 @@ from snd_net.tokenizer import PHASE_TO_ID, collate_obs, encode_obs
 
 
 DEFAULT_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_DATA_ROOT = Path(os.environ.get("SND_DATA_DIR", r"H:\SND-Net-Data"))
+_DEFAULT_DATA_STR = r"H:\SND-Net-Data" if os.name == "nt" else "/home/thecatist/SND-Net-Data"
+DEFAULT_DATA_ROOT = Path(os.environ.get("SND_DATA_DIR", _DEFAULT_DATA_STR))
 SIDE_POS_NAMES = ("顶面", "下面", "左面", "右面", "中面", "最右面")
 ACT_KIND_NAMES = {
     0: "USE_DIE",
@@ -63,16 +64,19 @@ def find_default_ckpt() -> str:
 
 def load_model_compat(
     ckpt_path: str,
-    meta: dict[str, int],
+    meta: dict[str, Any],
     preset: str,
     device: torch.device,
 ) -> tuple[SNDEntityTransformer, dict[str, Any]]:
     ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
     sd = dict(ckpt["model"] if "model" in ckpt else ckpt["model_state"])
-    if isinstance(ckpt.get("cfg"), dict):
-        cfg = ModelConfig(**ckpt["cfg"])
-    elif isinstance(ckpt.get("config"), dict):
-        cfg = ModelConfig(**ckpt["config"])
+    raw_cfg = ckpt.get("cfg") if isinstance(ckpt.get("cfg"), dict) else (ckpt.get("config") if isinstance(ckpt.get("config"), dict) else None)
+    if raw_cfg:
+        valid_fields = {f.name for f in ModelConfig.__dataclass_fields__.values()}
+        filtered = {k: v for k, v in raw_cfg.items() if k in valid_fields}
+        if "kw_specs" in filtered and isinstance(filtered["kw_specs"], list):
+            filtered["kw_specs"] = tuple(tuple(int(x) for x in r) for r in filtered["kw_specs"])
+        cfg = ModelConfig(**filtered)
     else:
         cfg = ModelConfig.cpu_test(meta) if preset == "cpu_test" else ModelConfig.rtx4060(meta)
         if "global_proj.weight" in sd:
@@ -81,11 +85,10 @@ def load_model_compat(
             cfg.d_ff = int(sd.get("blocks.0.ff.0.weight", torch.empty(768, cfg.d_model)).shape[0])
             cfg.n_layers = sum(1 for key in sd if key.startswith("blocks.") and key.endswith(".norm1.weight"))
             cfg.num_eff_types = int(sd.get("eff_enc.eff_emb.weight", torch.empty(cfg.num_eff_types, 0)).shape[0])
-            cfg.num_keywords = int(sd.get("eff_enc.kw_emb.weight", torch.empty(cfg.num_keywords, 0)).shape[0])
+            kw_w = sd.get("eff_enc.kw_res_emb.weight", sd.get("eff_enc.kw_emb.weight", torch.empty(cfg.num_keywords, 0)))
+            cfg.num_keywords = int(kw_w.shape[0])
             cfg.num_hero_cols = int(sd.get("col_emb.weight", torch.empty(cfg.num_hero_cols, 0)).shape[0])
             cfg.num_ent_sizes = int(sd.get("size_emb.weight", torch.empty(cfg.num_ent_sizes, 0)).shape[0])
-            cfg.num_traits = int(sd.get("trait_emb.weight", torch.empty(cfg.num_traits + 1, 0)).shape[0]) - 1
-            cfg.num_modifiers = int(sd.get("mod_emb.weight", torch.empty(cfg.num_modifiers + 1, 0)).shape[0]) - 1
 
     model = SNDEntityTransformer(cfg).to(device)
 
@@ -121,8 +124,8 @@ def fmt_eff_raw(eff: dict[str, Any] | None, eff_names: list[str], kw_names: list
     tgt_name = TGT_TYPE_NAMES[tgt] if 0 <= tgt < len(TGT_TYPE_NAMES) else f"TGT#{tgt}"
     kw_str = ",".join(kw_names[k] if 0 <= k < len(kw_names) else f"KW#{k}" for k in kws)
     orig_txt = ""
-    if eff.get("orig_t") or eff.get("orig_v"):
-        ot = int(eff.get("orig_t", 0))
+    ot = int(eff.get("orig_t", -1))
+    if ot >= 0:
         ov = int(eff.get("orig_v", 0))
         ot_name = eff_names[ot] if 0 <= ot < len(eff_names) else f"T#{ot}"
         orig_txt = f", orig={ot_name}({ov})"
@@ -371,6 +374,10 @@ def run_advisor(args: argparse.Namespace) -> None:
             "num_keywords": int(hello["num_keywords"]),
             "num_hero_cols": int(hello["num_hero_cols"]),
             "num_ent_sizes": int(hello["num_ent_sizes"]),
+            "num_cond_reqs": int(hello.get("num_cond_reqs", 64)),
+            "num_bonus_types": int(hello.get("num_bonus_types", 32)),
+            "num_allow_types": int(hello.get("num_allow_types", 32)),
+            "kw_specs": hello.get("kw_specs", []),
         }
 
         model, ckpt = load_model_compat(ckpt_path, meta, args.preset, device)
@@ -441,7 +448,7 @@ def run_advisor(args: argparse.Namespace) -> None:
             )
             mod_names = labels.get("mod_names") or []
             if mod_names:
-                print(f"  [词缀 Modifiers] 真实={mod_names} | 输入层hashes={obs.get('modifiers', [])}")
+                print(f"  [词缀 Modifiers] 真实={mod_names} | 输入层AST原语={obs.get('modifiers', [])}")
 
             # 1. 输入层对照（真实游戏 vs 模型实际看到的输入）
             hero_names = labels.get("hero_names") or []
@@ -648,7 +655,12 @@ def run_advisor(args: argparse.Namespace) -> None:
                             "prob": float(top_p),
                             "label": top_desc[:48],
                         }
-                    if enc.phase_id in (PHASE_TO_ID["LEVEL_END_HERO"], PHASE_TO_ID["LEVEL_END_ITEM"], PHASE_TO_ID["PARTY_SELECT"]):
+                    if enc.phase_id in (
+                        PHASE_TO_ID["LEVEL_END_HERO"],
+                        PHASE_TO_ID["LEVEL_END_ITEM"],
+                        PHASE_TO_ID["LEVEL_END_EVENT"],
+                        PHASE_TO_ID["PARTY_SELECT"],
+                    ):
                         for prob, _, _, _, _, act, desc in rows:
                             if int(act.get("kind", -1)) in (3, 4):
                                 hud_guide["options"].append({"idx": int(act.get("src_idx", -1)), "prob": float(prob), "label": desc[:32]})
@@ -716,6 +728,7 @@ def run_advisor(args: argparse.Namespace) -> None:
                 elif enc.phase_id in (
                     PHASE_TO_ID["LEVEL_END_HERO"],
                     PHASE_TO_ID["LEVEL_END_ITEM"],
+                    PHASE_TO_ID["LEVEL_END_EVENT"],
                     PHASE_TO_ID["PARTY_SELECT"],
                 ):
                     send_act(proc, {

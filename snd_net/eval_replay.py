@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import os
 import re
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import torch
@@ -21,8 +23,8 @@ def clean_tag(s: str) -> str:
 
 
 SIDE_POS_NAMES = ("顶面", "下面", "左面", "右面", "中面", "最右面")
-OPTION_PHASES = ("PARTY_SELECT", "LEVEL_END_HERO", "LEVEL_END_ITEM")
-MACRO_PHASES = ("PARTY_SELECT", "LEVEL_END_HERO", "LEVEL_END_ITEM", "EQUIP_PHASE")
+OPTION_PHASES = ("PARTY_SELECT", "LEVEL_END_HERO", "LEVEL_END_ITEM", "LEVEL_END_EVENT")
+MACRO_PHASES = ("PARTY_SELECT", "LEVEL_END_HERO", "LEVEL_END_ITEM", "LEVEL_END_EVENT", "EQUIP_PHASE")
 
 
 def format_option_step_text(
@@ -191,7 +193,10 @@ def evaluate_fixed_seeds(
                     enc = encode_obs(obs)
                     if mode == "random":
                         if enc.phase_id == PHASE_TO_ID["ROLLING"]:
-                            lock = [int(rng.integers(0, 2)) if alive else 0 for alive in enc.hero_alive_mask]
+                            lock = [
+                                (int(rng.integers(0, 2)) if can_r else 1) if alive else 0
+                                for alive, can_r in zip(enc.hero_alive_mask, enc.hero_reroll_mask)
+                            ]
                             stop = int(rng.integers(0, 2))
                             obs, _reward, done, info = env.step_rolling(lock, stop)
                         else:
@@ -206,11 +211,17 @@ def evaluate_fixed_seeds(
                             stop_prob = torch.sigmoid(out["stop_logit"][0])
                             if mode == "stochastic":
                                 lock_sample = torch.bernoulli(lock_prob, generator=torch_gen).cpu().numpy()
-                                lock = [int(s > 0.5 and alive) for s, alive in zip(lock_sample, enc.hero_alive_mask)]
+                                lock = [
+                                    (int(s > 0.5) if can_r else 1) if alive else 0
+                                    for s, alive, can_r in zip(lock_sample, enc.hero_alive_mask, enc.hero_reroll_mask)
+                                ]
                                 stop = int(torch.bernoulli(stop_prob, generator=torch_gen).item() > 0.5)
                             else:
                                 lock_np = lock_prob.cpu().numpy()
-                                lock = [int(p >= 0.5 and alive) for p, alive in zip(lock_np, enc.hero_alive_mask)]
+                                lock = [
+                                    (int(p >= 0.5) if can_r else 1) if alive else 0
+                                    for p, alive, can_r in zip(lock_np, enc.hero_alive_mask, enc.hero_reroll_mask)
+                                ]
                                 stop = int(stop_prob.item() >= 0.5)
                             obs, _reward, done, info = env.step_rolling(lock, stop)
                         else:
@@ -360,10 +371,16 @@ def generate_replay_from_model(
                 lock_probs = torch.sigmoid(out["lock_logits"][0][: len(enc.hero_alive_mask)]).cpu().numpy()
                 if stochastic:
                     stop_act = int(torch.bernoulli(torch.tensor(stop_prob)).item())
-                    lock_mask = [int(torch.bernoulli(torch.tensor(p)).item()) if alive else 0 for p, alive in zip(lock_probs, enc.hero_alive_mask)]
+                    lock_mask = [
+                        (int(torch.bernoulli(torch.tensor(p)).item()) if can_r else 1) if alive else 0
+                        for p, alive, can_r in zip(lock_probs, enc.hero_alive_mask, enc.hero_reroll_mask)
+                    ]
                 else:
                     stop_act = 1 if stop_prob >= 0.5 else 0
-                    lock_mask = [1 if (p >= 0.5 and alive) else 0 for p, alive in zip(lock_probs, enc.hero_alive_mask)]
+                    lock_mask = [
+                        (1 if p >= 0.5 else 0) if (alive and can_r) else (1 if alive else 0)
+                        for p, alive, can_r in zip(lock_probs, enc.hero_alive_mask, enc.hero_reroll_mask)
+                    ]
 
                 obs_before = obs_raw
                 obs_raw, reward, done, info = env.step_rolling(lock_mask, stop_act)
@@ -385,7 +402,12 @@ def generate_replay_from_model(
                 act_idx = int(torch.distributions.Categorical(probs=torch.from_numpy(probs)).sample().item()) if stochastic else int(probs.argmax())
 
                 if phase in OPTION_PHASES:
-                    short_phase = {"PARTY_SELECT": "PARTY", "LEVEL_END_HERO": "HERO", "LEVEL_END_ITEM": "ITEM"}[phase]
+                    short_phase = {
+                        "PARTY_SELECT": "PARTY",
+                        "LEVEL_END_HERO": "HERO",
+                        "LEVEL_END_ITEM": "ITEM",
+                        "LEVEL_END_EVENT": "EVENT",
+                    }[phase]
                     opt_text = format_option_step_text(obs_raw, labels, act_idx, probs=probs)
                     first, *rest = opt_text.split("\n", 1)
                     log(f"  [Step {step_idx:3d} {short_phase}] {first}  (V={val:+.3f})")
@@ -629,15 +651,17 @@ def run_replay(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
+    default_data_dir = r"H:\SND-Net-Data" if os.name == "nt" else "/home/thecatist/SND-Net-Data"
+    data_root = Path(os.environ.get("SND_DATA_DIR", default_data_dir))
     p = argparse.ArgumentParser(description="SND-Net Human-Readable Replay & SaveState Exporter")
-    p.add_argument("--ckpt", type=str, default="checkpoints/snd_net_u100.pt")
+    p.add_argument("--ckpt", type=str, default="")
     p.add_argument("--preset", choices=["cpu_test", "rtx4060"], default="cpu_test")
     p.add_argument("--difficulty", type=int, default=2)
     p.add_argument("--seed", type=int, default=1001)
     p.add_argument("--max-steps", type=int, default=300)
     p.add_argument("--stochastic", action="store_true")
     p.add_argument("--cpu", action="store_true")
-    p.add_argument("--out", type=str, default="replays/replay_latest.md")
+    p.add_argument("--out", type=str, default=str(data_root / "replays" / "replay_latest.md"))
     args = p.parse_args()
     run_replay(args)
 

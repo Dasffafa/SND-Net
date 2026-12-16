@@ -1,170 +1,130 @@
-# SND-Net 网络输入层评估与奖励函数设计规范
+# SND-Net 网络输入层架构与奖励函数规范
 
-本文档基于对 `/home/thecatist/thecatist/snd` 的实际逆向分析与无头控制实测结果编写，说明当前无头引擎的运行状况、神经网络输入层（Observation）的完整结构设计，以及基于游戏统计系统的奖励函数设计方案。
-
----
-
-## 1. 无头控制实现现状（零动画开销验证）
-
-已在 `/home/thecatist/thecatist/SND-Net/envs/` 中实现纯无头战斗控制器，**未修改原游戏任何文件**：
-* [HeadlessBattleController.java](file:///home/thecatist/thecatist/SND-Net/envs/HeadlessBattleController.java)
-* [HeadlessBattleTest.java](file:///home/thecatist/thecatist/SND-Net/envs/HeadlessBattleTest.java)
-* [HeadlessRunTest.java](file:///home/thecatist/thecatist/SND-Net/envs/HeadlessRunTest.java)
-
-### 已实现并实测通过的功能
-1. **零动画/零物理等待**：
-   * 绕过 `Die.roll()` 的 Bullet 3D 物理抛掷与 `SlidingToMiddle` 动画，改用 `die.setSide(sideIdx)` + `die.setState(Die.DieState.Stopped)` 瞬间完成骰子落面。
-   * 绕过 `DamagePhase` 的 `Tann.delay(0.1f, ...)` 延时，直接调用 `fl.enemyTurn()` + `fl.instantCatchup()` + `fl.resetTurn(true)` 推进回合。
-2. **完整战斗动作控制**：
-   * 敌人掷骰与意图生成（`futureCommands` -> `Future` 快照预计伤害）。
-   * 玩家初始掷骰与 2 次锁骰重掷（`rerollHeroes(boolean[] lockMask)`）。
-   * 骰子执行：**攻击（`伤害`）、格挡（`格挡`）、治疗（`治疗`/`治疗与格挡`）、产魔（`魔力`）**，自动过滤 `EffType.空白` 无效面。
-   * 魔法/技能施放：通过 `SpellUtils.getAvailableSpells(present)`、`present.isAbilityAvailable(ab)`、`Spell.canCast(present)` 与 `present.getAbilityCost(sp)` 精确校验合法性后执行。
-3. **完整 1~20 关战后升阶/选装与 `Modifier` 预留**：
-   * 通过 `ctx.onWinLevel()`、`ctx.addPhasesFromCurrentLevel()` 以及对 `TransformPhase` 的递归解包，实现战后英雄升阶（`ChoicePhase`）和物品奖励选择与自动穿戴。
-   * 预留 `getActiveModifiers()` / `addModifier()` 接口；第一阶段普通模式（`Difficulty.普通`）中 `activeModifiers` 为空（`0`），后续不公模式直接复用。
-4. **实测吞吐性能**：
-   * 单场战斗基准（200 场，[HeadlessBattleTest.java](file:///home/thecatist/thecatist/SND-Net/envs/HeadlessBattleTest.java)）：`4552` 步耗时 `1874 ms`，**`2429.0 steps/sec`（`106.7 battles/sec`）**，随机策略第 1 关胜率 `63.5%`。
-   * 完整多关流程（20 局，[HeadlessRunTest.java](file:///home/thecatist/thecatist/SND-Net/envs/HeadlessRunTest.java)）：共战斗 `64` 场、完成 `44` 次战后升阶/选装决策，耗时 `1037 ms`。
+本文档记录 SND-Net 当前已落地的无头仿真协议、**分表紧凑型实体 Transformer 输入层（Type-Segmented Entity Transformer Input Layer）**、**游戏引擎 AST 原语分解机制**，以及强化学习奖励与辅助监督头实现规范。
 
 ---
 
-## 1.1 骰子面价值评估用于“物品初始权重”的合理性实测评估
+## 1. 无头控制与全阶段状态机现状
 
-在 `HeadlessBattleController` 中已实现 `evaluateItemEquipDelta(Hero, Item)`：通过无副作用地临时试穿物品并用 `new EntState(hero, null, globals)` 重新结算 6 个骰子面，计算装备前后 `EntSide.getValueFromEffect()` 的总分差值 $\Delta \text{Tier}$。
+无头控制器与 NDJSON 服务端位于 [envs/](file:///home/thecatist/catist_treasures/SND-Net/envs)（**未修改原游戏任何文件**）：
+- [HeadlessBattleController.java](file:///home/thecatist/catist_treasures/SND-Net/envs/HeadlessBattleController.java)
+- [HeadlessGymServer.java](file:///home/thecatist/catist_treasures/SND-Net/envs/HeadlessGymServer.java)
+- [LiveAdvisorLauncher.java](file:///home/thecatist/catist_treasures/SND-Net/envs/LiveAdvisorLauncher.java) / [LivePlayLauncher.java](file:///home/thecatist/catist_treasures/SND-Net/envs/LivePlayLauncher.java)
+- [HeadlessBattleTest.java](file:///home/thecatist/catist_treasures/SND-Net/envs/HeadlessBattleTest.java) / [HeadlessRunTest.java](file:///home/thecatist/catist_treasures/SND-Net/envs/HeadlessRunTest.java) / [DifferentialTest.java](file:///home/thecatist/catist_treasures/SND-Net/envs/DifferentialTest.java)
 
-* **合理的部分（为什么值得用作初始先验）**：
-  * 对直接加点数或替换空白/弱面的装备，该指标能准确区分“装给谁收益最大”。例如实测中`箭矢`装在`战士`上为 `+4.03`，装在`盗贼`上仅 `+0.37`；`箭袋`装在`无赖`上为 `+3.80`，装在`战士`上仅 `+0.30`。在训练第 0 步能有效避免随机乱装。
-* **不合理/有局限的部分（为什么只能做可学习的初始权重，不能写死）**：
-  1. **纯 `Trait` 物品算不出面差值**：如`记忆`等不直接改写骰面的物品，$\Delta \text{Tier} = 0$（目前已补充 `0.1 * item.getTier()` 的微弱兜底）。
-  2. **复杂机制/词条替换会被低估为负分**：实测显示，部分 Tier 1 正面物品（如`玩偶` `-4.40`、`咒术笔记` `-2.82`、`蝴蝶刀` `-1.00`）因替换了高白值基础面，在静态面估值公式下反而得出**负差值**，因为该公式无法理解关键词联动和法术协同。
-* **结论**：将该机制作为**初始冷启动先验偏置（Initial Prior）是合理的**，但必须在后续 PPO 训练中允许神经网络自由修正甚至推翻它。
+### 已落地能力
+1. **零动画/零物理等待**：跳过 Bullet 3D 骰子物理与 `DamagePhase` 延时，单核吞吐稳定在 **`2100+ steps/sec`（`100+ battles/sec`）**。
+2. **全 7 类游戏阶段闭环（`PHASES`）**：
+   - `ROLLING`：掷骰、自动锁定判定（`Sticky`/`AutoLock` -> `can_reroll=0`）、锁骰重掷与停骰决策。
+   - `TARGETING`：出骰、施放法术/战术、结束回合，附带**完整复刻 `FightLog.addCommand`（含 `preEnact`、`lockSave`、`onRescue` 拯救/邪恶、`onKill` 狂暴/愧疚）的 1 步原生快照差分预览 `act_preview`**（经 [DifferentialTest.java](file:///home/thecatist/catist_treasures/SND-Net/envs/DifferentialTest.java) 逐动作严格对齐校验）。
+   - `PARTY_SELECT`：开局队伍布局选择（导出队伍颜色构成直方图与初始英雄面板）。
+   - `LEVEL_END_HERO`：英雄升阶选择（修复 `LevelupHeroChoosable` 的 `optIdx` 传入、被替换英雄指针 `hero_idx` 与**保留原装备后的真实 6 面升级预览**）。
+   - `LEVEL_END_ITEM`：物品奖励选择（支持单选、多选与跳过）。
+   - `LEVEL_END_EVENT`：完整覆盖多选/点买 `ChoicePhase`（`UpToNumber`、不公/诅咒模式 `PointBuy`、`Optional`）以及非 `ChoicePhase` 事件阶段（`TradePhase` 祭坛/交易、`ChallengePhase` 额外怪物挑战、`ItemCombinePhase` 铁砧合成、`PositionSwapPhase` 英雄换位、`HeroChangePhase` 英雄重随）。
+   - `EQUIP_PHASE`：战前逐英雄配装（保护 `ForceEquip` 诅咒绑定装备不被卸下，并向选项导出 `evaluateEquipChangedSides` 穿戴后实际改变的骰面预览）。
+3. **战外干净面板与下关怪物 6 面情报预览**：
+   - 所有战外阶段（含课程跳关 Step 0 的 `LEVEL_END_*` 与 `EQUIP_PHASE`）统一基于 `Party` 干净 `EntState` 序列化全队英雄（绝不出现空列表 `[]` 或残留上场战斗尸体状态），并同时导出下一场战斗敌人的完整 6 面骰子分布预览（`up_eff: null`）。
 
 ---
 
-## 2. 网络输入层（Observation）完整评估与设计
+## 2. 分表紧凑型输入层与游戏引擎原语设计
 
-由于游戏存在**队伍人数不固定（如棺材/双子）**、**物品动态修改骰子面**、**Buff/特质叠加**以及**跨实体指向**，输入层必须采用 **Entity Transformer（变长实体表 + 子实体池化）** 结构，而不是固定维度的一维向量。
+### 2.1 设计原则：消除宽稀疏矩阵、重复特征与 Hash 碰撞
 
-### 2.1 实体表总览（Main Tokens）
+早期输入层曾将所有子表按主序列总长 `[T, ...]` 补齐、拼接 `845` 维宽稀疏选项向量，并对 `Personal`（特质/Buff/装备被动）与 `Modifier`（全局祝福/诅咒）采用 `hashCode() % 512` 编码。重构后的输入层（[tokenizer.py](file:///home/thecatist/catist_treasures/SND-Net/snd_net/tokenizer.py) + [model.py](file:///home/thecatist/catist_treasures/SND-Net/snd_net/model.py)）遵循四项原则：
 
-| 实体类型 | 数量 | 作用 |
+1. **按类型分表紧凑存储（Type-Segmented Compact Tensors）**：
+   - `Heroes [N_H]`、`Monsters [N_M]`、`Abilities [N_A]`、`Options [N_O]` 各自独立成表，不再分配 `[T, ...]` 80%+ 全零行。
+   - 战斗阶段 `N_O = 0` 时，整个 `Option` 编码器直接跳过（**0 内存、0 FLOPs**）；已阵亡/逃跑且未被任何动作引用的怪物在主序列 `tok_mask` 中直接置 `False`，移出 $O(T^2)$ 自注意力计算，同时彻底清零尸体残留 HP/护盾/意图（`up_eff: null -> PAD=0`）。
+2. **游戏引擎 AST 原语分解替代 Hash ID**：
+   - 彻底移除 `trait_emb (513×d/2)` 与 `mod_emb (513×d)`，消除全部 `AffectSides` 碰撞到同一 ID、低频诅咒/物品零样本失明的问题。
+   - 所有 `Personal` 与 `Global`/`Modifier` 在 Java 端递归拆解为 **13 元组引擎原语**，由共享 `TriggerEncoder` 编码，并**直接复用 `EffEncoder` 与 `kw_table()`**。
+   - 全部 191 个 `Keyword` 通过 Java 导出的 10 维引擎原语表 `kw_specs` 做**无偏线性子空间合成（`bias=False`）+ 小方差自由残差（`std=0.01`）**，初始化第 0 步即可令稀有长尾词条（如`四次使用`、`如三`、`超越生长`）与同机制高频词条在余弦空间自然聚类。
+3. **空间槽位显式建模（`slot_emb` + `rel_pos`）**：
+   - 针对游戏内的 `Top` / `Bot` / `Mid` / `顺劈（Cleave）` / 相邻与前后排（`backRow`）空间拓扑，为英雄和怪物引入离散纵向槽位嵌入 `slot_emb (1..16)` 与归一化相对位置 `rel_pos`，替代对槽位盲目的纯无序集合假设。
+4. **特征正交去重与角色标签加性组合**：
+   - 移除 `side_proj` 内破坏重掷对称性的 `up_flag_emb` 与动作头 `act_scorer` 中重复拼接的第 3 份 `src_face_feat`；将 `ab_proj`（原 `4*d` 稀疏拼接）与 `opt_detail_in`（原 `845` 维稀疏拼接）改为 $\mathbb{R}^d$ 内的角色标签加性组合，**输入层参数量精简 ~45%**（`rtx4060` 预设下输入层从 `~1.71M` 降至 `957k`，总参数 `3.26M`；`cpu_test` 总参数 `1.24M`）。
+
+---
+
+### 2.2 13 元组 AST 触发器原语规范（`TriggerEncoder`）
+
+Java 端 `HeadlessGymServer.decomposePersonal` / `decomposeGlobal` / `decomposeModifier` 递归解包 `AffectSides`、`LinkedPersonal`、`MonsterPassive`、`OnHit`、`StartOfTurn`、`GlobalHeroes`、`GlobalMonsters`、`GlobalTurnRequirement` 等包装器（并过滤 `skipNetAndIcon()` 纯 UI 占位特质），输出如下 13 维整数元组：
+
+| 槽位 | 字段名 | 取值范围 | 语义说明 |
+| ---: | :--- | :--- | :--- |
+| 0 | `scope` | `1..8` | 作用范围：`1=SELF`, `2=ALLY_HEROES`, `3=ENEMY_MONSTERS`, `4=ALL_ENTITIES`, `5=HERO_FILTERED`, `6=MONSTER_FILTERED`, `7=EVERY_NTH`, `8=GLOBAL_RULE` |
+| 1 | `filter_arg` | 整数 | 范围过滤参数（如等级、槽位、每第 $N$ 个实体） |
+| 2 | `when` | `1..12` | 触发时机：`1=PASSIVE_SIDE`, `2=PASSIVE_STAT`, `3=START_COMBAT`, `4=START_TURN`, `5=END_TURN`, `6=AFTER_USE_DIE`, `7=AFTER_USE_ABILITY`, `8=ON_HIT_TAKEN`, `9=ON_DEATH`, `10=ON_KILL_OR_RESCUE`, `11=ON_HEAL_OR_SHIELD`, `12=CAMPAIGN_META` |
+| 3 | `cond` | `0..10` | 触发条件：`0=ALWAYS`, `1=SPECIFIC_SIDES`, `2=HAS_EFF_TYPE`, `3=KEYWORD_COND`, `4=PIP_COND`, `5=HP_COND`, `6=SHIELD_COND`, `7=TURN_COND`, `8=POS_COND`, `9=COUNT_COND`, `10=OTHER_COND`（Python 侧偏移 `+1`，保留 `0=PAD`） |
+| 4 | `side_bits` | `0..63` | 6-bit 骰面掩码（指示作用于 `0..5` 哪几个骰面） |
+| 5 | `op` | `1..28` | 原子操作码：`1=ENACT_EFF`, `2=FLAT_BONUS`, `3=ADD_KEYWORD`, `4=REMOVE_KEYWORDS`, `5=REPLACE_SIDE`, `6=CHANGE_EFF_TYPE`, `7=MULT_BONUS`, `8=SET_VALUE`, `9=GRANT_ABILITY`, `10=MAX_HP_DELTA`, `11=INCOMING_BONUS`, `12=SHIELD_HEAL_BONUS`, `13=POISON_MOD`, `14=IMMUNITY`, `15=MAX_HP_CAP_OR_PIP`, `16=REGEN`, `17=DODGE`, `18=STAT_RULE`, `19=BACK_ROW`, `20=KEEP_RESOURCE`, `21=AUTO_LOCK`, `22=STOP_RESURRECT`, `23=DEATH_PENALTY_MOD`, `24=MANA_CAP_DELTA`, `25=REROLL_DELTA`, `26=SPELL_COST_DELTA`, `27=MONSTER_COUNT_OR_SUMMON`, `28=LOOT_OR_LEVEL_RULE` |
+| 6 | `val` | 整数 | 原子操作主数值（点数加成、血量增减、上限阈值等） |
+| 7 | `turns` | `>= 0` | 剩余持续回合数（`0` 表示永久被动，`>0` 表示临时 Buff/Debuff） |
+| 8..11 | `eff_t/v/fr/tgt` | 1-based / int | 内嵌 `Eff` 效果原语（`eff_t=0` 表示无内嵌效果；非零时直接送入共享 `EffEncoder`） |
+| 12 | `kw_id` | `0..num_kw` | 关联的 `Keyword` 1-based ID（`0` 表示无；直接查共享 `EffEncoder.kw_table()`） |
+
+---
+
+### 2.3 各分表详细特征字段
+
+所有连续/整数标量统一采用线性截断归一化 `norm_lin(x, scale, lo, hi)`，保留小整数精确可加减性。
+
+#### A. `GLOBAL` Token（`NUM_GLOBAL_SCALARS = 26` + `MAX_MODS = 16` 条 AST 词缀原语）
+- `[0..3]`：当前关卡 `level/20`、总关卡 `total/20`、进度比 `level/total`、`is_boss`。
+- `[4..10]`：连续 7 维 `phase` One-Hot（`ROLLING`, `TARGETING`, `LEVEL_END_HERO`, `LEVEL_END_ITEM`, `PARTY_SELECT`, `EQUIP_PHASE`, `LEVEL_END_EVENT`）。
+- `[11..16]`：回合数 `turn`、剩余重掷 `rerolls/2`、当前魔力 `mana`、魔力上限 `max_mana`、回合末预计阵亡人数 `num_future_dead/5`、团灭预警 `future_wipe`（已移除冗余 `any_future_dead`）。
+- `[17..20]`：**本回合行动历史**——已用骰子数 `dice_used`（支撑`序列`/`连锁`/`首发`/`第六`）、已施法数 `spells_used`（支撑`集聚`）、`has_last_pip` 与上一动作点数 `last_pip`（支撑`仿效`/`回响`/`既视感`）。
+- `[21..25]`：**事件/点买控制上下文**——`is_multi_or_pointbuy`、`is_event_offer`、剩余可选数 `picks_left`、剩余点买预算 `budget_left`、`in_battle` 标志。
+
+#### B. `HERO` Table（`[N_H, ...]`，`NUM_HERO_SCALARS = 32`）
+- **离散嵌入**：颜色 `hero_col`、体型 `hero_size`、纵向槽位 `hero_slot (1..16)`。
+- **生存与双快照特征**：`hp`、`max_hp`、`hp_ratio`、`shields`、`poison`、`incoming`、**有符号 `future_hp`（`lo = -30.0`，完整保留过量致死缺口以便精确计算救援所需盾/奶量）**、`future_dead`、`in_buffs`、`buffs`、`regen`、`in_poison`、`future_buffs_d`。
+- **行动、重掷与跨战斗状态**：`tier`、`dead`、`used`、`locked`、**`can_reroll`（区分 `AutoLock`/`黏着` 不可重掷骰）**、`is_equip_target`、`open_slots`、`eq_cnt`、`eq_tier`、`has_forced`、`is_perma`（永死标记）、`died_penalty`（曾阵亡半血惩罚）、`cantrip_up`（当前朝上面是否含`戏法`）、`stunned`、`dodge`、`keep_shields`、`back_row`、`cleansable`、连续相对槽位 `rel_pos`。
+- **6 个固有骰面（`h_sides_proj [N_H, 6, d]`）**：共享 `_encode_sides`（`EffEncoder` + `side_pos_emb(0..5)` + 石化/耗竭/虚弱可恢复原面 `orig_t/orig_v`，无原面时 `orig_t=-1 -> PAD=0`），经非空掩码 **Mean + Max 双池化**汇入英雄特征；战斗内寸活英雄的当前朝上面 `hero_up_eff` 通过独立 `hero_up_proj` 注入。
+- **特质与 Buff**：`hero_trig_* [N_H, 12, ...]` 经共享 `TriggerEncoder`（Mean + Max 池化）注入。
+
+#### C. `MONSTER` Table（`[N_M, ...]`，`NUM_MONSTER_SCALARS = 16`）
+- **离散嵌入**：体型 `mon_size`、纵向槽位 `mon_slot (1..16)`。
+- **去重后正交标量**：`hp`、`max_hp`、`hp_ratio`、`shields`、`poison`、`dead`、`back_row`、`stunned`、`imm_phys`、`imm_spell`、`trig_pip`、`summon_cnt`、`summon_hp`、`summon_sz`、`is_reinforcement`、`rel_pos`（已移除可由意图/目标线性推出的冗余 `total_dmg`、`threatens_lethal`、`hp - trig_pip`）。
+- **当前意图 + 完整 6 面分布 + 目标指针**：
+  - `mon_up_*`：当前掷出意图（阵亡/逃跑或战前预览时严格为 `null -> PAD=0`，绝无假伤害意图）。
+  - **`mon_sides_* [N_M, 6, ...]`**：复用与英雄完全相同的 `_encode_sides` + `_pool_sides`，赋予网络评估敌方下回合掷骰威胁分布及战前针对性选装/配装的能力。
+  - `mon_tgt_toks [N_M, 6]`：直接索引 `h_tok` 聚合受击英雄表征。
+  - `mon_trig_* [N_M, 12, ...]`：怪物被动与 Buff 的 AST 原语池化。
+
+#### D. `ABILITY` Table（`[N_A, ...]`，`NUM_ABILITY_SCALARS = 18`）
+- **正交标量**：魔力消耗 `cost`、`can_cast`、`is_tactic`（已移除共线项 `1 - is_tactic`）、消耗骰子英雄数 `len(cost_heroes)/5`、**本回合已使用次数 `used_turn`**（支撑`枯竭`/`引导`/`单次施放`）、以及 `13` 维战术骰面需求向量。
+- **角色标签加性效果组合**：主效果 `eff` 与存在时的 `or_f`、`or_t`、`bonus` 通过 `ab_role_emb(3, d)` 在 $\mathbb{R}^d$ 内加性融合，并聚合 `cost_heroes` 的当前朝上面表征。
+
+#### E. `OPTION` Table（`[N_O, ...]`，`NUM_OPTION_SCALARS = 27`，战斗阶段 `N_O = 0`）
+- **统一 9 类选项 One-Hot（`[0..8]`）**：
+  `0=HERO_UPGRADE`, `1=ITEM_REWARD`, `2=MODIFIER_CHOICE`, `3=OTHER_CHOOSABLE`, `4=PARTY_LAYOUT`, `5=EQUIP_BAG_ITEM`, `6=EVENT_ACCEPT`, `7=EVENT_DECLINE`, `8=CHOICE_CONFIRM`。
+- **通用代价/收益标量（`[9..26]`）**：`tier`、`slot_idx`、`is_potion`、`mod_tier`、`max_hp`（或升级/穿戴 $\Delta\text{MaxHP}$）、`has_sides`、`has_ability`，以及 **11 维 `sub_counts`**（物品得失数/阶数和、诅咒数/阶数和、祝福数/阶数和、英雄/颜色计数、随机标志、`Or` 标志、挑战额外怪物数量与总血量；已移除与动作头重复的 `prior`）。
+- **模块化 $\mathbb{R}^d$ 加性子编码**：按需叠加关联英雄 `opt_hero_tok`（升阶被替换英雄 / 最佳试穿英雄 / 换位英雄 A）、第二关联英雄 `opt_hero2_tok`（`PositionSwapPhase` 英雄 B）、装备改面掩码与目标原面 `opt_mod_side_mask`、候选/改后 6 面池化 `opt_sides_*`、AST 触发器原语 `opt_trig_*`（同时覆盖物品被动与祝福/诅咒原语）、关键词 `opt_kw` 与附带技能 `opt_ab_*`。
+
+---
+
+## 3. 奖励函数与辅助监督头（与代码严格对齐）
+
+单步奖励由 `HeadlessGymServer.computeStepBattleReward` 与关卡结算共同构成：
+
+| 奖励项 | 当前实现数值 | 说明 |
 | :--- | :--- | :--- |
-| **`GLOBAL` Token** | 固定 `1` 个 | 承载全局局势、当前阶段、魔力与重掷次数；最终输出挂载 Value/Win/Aux 头 |
-| **`HERO` Tokens** | 变长 $N_H$（通常 5，兼容 1~8+） | 存活/阵亡英雄状态，池化了各自的 6 个骰子面、特质与 Buff |
-| **`MONSTER` Tokens** | 变长 $N_M$ | 场上敌人状态、当前掷出的骰子面及预计攻击目标 |
-| **`ABILITY` Tokens** | 变长 $N_A$ | 当前可用的法术（Spells）与战术（Tactics） |
-| **`OPTION` Tokens** | 变长 $N_O$（仅战外） | 战后升阶英雄选项、待选物品、诅咒/祝福选项 |
-| **`ACTION` Rows** | 变长 $N_{\text{act}}$ | 每一条合法动作（含 `(source_idx, target_idx)` 指针）与 `act_mask` |
+| 每步时间惩罚 | `-0.0002` | 配装阶段（`EQUIP_PHASE`）为 `0.0` |
+| 有效伤害 | `+0.001 * effDmg` | 仅统计实际扣减的敌方 HP |
+| 有效格挡 + 非溢出治疗 | `+0.003 * (effBlock + effHeal)` | 仅统计抵消即将受击或恢复真实缺失 HP 的部分 |
+| 当步阻止未来阵亡 | `+0.015 * effSave` | 当步使 `Future` 快照中即将阵亡的存活英雄数减少 |
+| 单场稠密助推上限 | `DENSE_BATTLE_CAP = 0.05` | 严防刷盾/刷奶死循环 |
+| 击杀/驱逐敌人（按体型） | `small +0.005 / reg +0.015 / big +0.03 / huge +0.06` | 受开局初始敌人总分池 `remainingKillCap` 硬封顶，召唤小怪不额外刷分 |
+| 英雄阵亡惩罚 | 普通 `-0.06` / 永死 `-0.18` | 区分下关半血复活与不可逆永久减员 |
+| 战内血量势能差分 | `0.02 * (mean_hp_ratio' - mean_hp_ratio)` | 仅在单场战斗内部逐步计算，跨战斗自动归零 |
+| 战斗胜利推进 | 普通 `0.08 + 0.010 * level`；Boss `0.30 + 0.018 * level` | 随关卡深度递增的核心推进奖励 |
+| 整局 / 课程目标胜利 | `+5.0` | 第 20 关通关或课程目标 Boss 胜利 |
+| 战败 / 50 回合上限判负 | `-0.5` | 全灭或触发 `MAX_TURNS_PER_BATTLE = 50` |
 
-*(注：所有可能无上限增长的数值字段在送入网络前统一做 `symlog(x) = sign(x) * log1p(|x|)` 缩放；空白面占位值 `-999` 统一置 `0`。)*
-
----
-
-### 2.2 各 Token 详细特征字段（均已对应游戏引擎真实 API）
-
-#### A. `GLOBAL` Token
-* **关卡进度**：`ctx.getCurrentLevelNumber()`、`ctx.getTotalLength()`、进度比例 `level / total`、是否 Boss 战（`ctx.isBossFight()`）。
-* **当前阶段（One-Hot `Kind`）**：`ROLLING`（掷骰锁骰阶段）/ `TARGETING`（出骰与施法阶段）/ `LEVEL_END_HERO`（战后升阶）/ `LEVEL_END_ITEM`（战后选装）。
-* **回合与资源**：`present.getTurn()`、剩余重掷次数 `rerollsRemaining`（0/1/2）、当前魔力 `present.getTotalMana()`、魔力上限 `present.getMaxMana()`。
-* **全局词缀（`Modifier` / `Global`）**：`ctx.getCurrentModifiers()` 作为全局子实体池化进 `GLOBAL` Token。
-
-#### B. `HERO` Token（每个英雄 1 行）
-* **基础生存（来自 `Present` 与 `Future` 双快照）**：
-  * 当前 HP / MaxHP 及其比例（`hs.getHp()`, `hs.getMaxHp()`）
-  * 当前护盾 `hs.getShields()`
-  * **预计受击与濒死预警**（来自 `Future` 快照）：`futureHs.getIncomingDamage()`、`futureHs.getHp()`、**`futureHs.isDead()`（本回合结束后是否即将阵亡——可直接辅助触发 Rescue/拯救 类特质与免死/护盾救援决策）**，以及是否有即将到来的 Buff（`hasIncomingBuffs()`）
-  * 中毒层数/预计毒伤 `hs.getPoisonDamageTaken()`、Buff 数量 `hs.numBuffs()`
-  * 英雄颜色 `HeroCol`（One-Hot）、体型 `EntSize`（`small` / `reg` / `big` / `huge` One-Hot）、等级/Tier、是否阵亡 `hs.isDead()`（是否永久死亡作为英雄身上的一项 `Trait` 特性，由下面的 `Trait / Buff` 子实体池化统一传入，无需额外单独硬编码）
-* **行动与骰子状态**：
-  * 本回合是否已使用骰子（`usedHeroesThisTurn`）
-  * 骰子状态（是否锁定 `DieState.Locked`）
-  * **当前朝上骰子面索引**（`die.getSideIndex()`，0~5）
-* **子实体池化（Kids -> 汇入对应 `HERO` Token）**：
-  1. **6 个结算后的骰子面（`EntSideState`）**：直接读取 `side.getCalculatedEffect()`，编码为：
-     * `EffType`（20 种枚举：伤害、格挡、治疗、治疗与格挡、魔力、空白、状态效果、击杀、重掷、召唤等）
-     * `symlog(eff.getValue())`（空白面置 `0`）
-     * `eff.getKeywords()` 的 Multi-Hot 向量（如顺劈、毒、生长、超越、刷新等）
-     * `is_current_up` 标记（是否为当前掷出的那一面）
-  2. **英雄特性与当前 Buff（`Trait` / `Buff`）**：作为子实体池化进英雄向量。
-
-#### C. `MONSTER` Token（每个敌人 1 行）
-* **基础生存**：怪物类型 ID（+ 静态特征先验）、**体型 `EntSize`（`small` / `reg` / `big` / `huge` 4 维 One-Hot）**、当前 HP / MaxHP 及其比例、护盾 `getShields()`、毒伤 `getPoisonDamageTaken()`、是否已逃跑/死亡。
-* **特殊血条与免疫机制（直接调 `EntState` 原生接口）**：
-  * `ms.immuneToDamage(false)`（当前是否物理/骰子伤害免疫）
-  * `ms.immuneToDamage(true)`（当前是否法术伤害免疫 / 魔免）
-  * `ms.getMinTriggerPipHp()`（下一个锁血/阶段血条阈值，如 Boss 阶段线或特殊血格边界）
-  * `ms.getActivePersonals()` 作为子实体池化进 `MONSTER` Token（自动覆盖板岩“每次最多掉 1 血”、反伤、闪避等全部特殊规则，无需手写 `if/else`）
-* **当前意图（来自 `Future` 与 `Die`）**：
-  * 本回合掷出的具体骰子面 `EntSideState`（同上：`EffType + symlog(value) + keywords`）
-  * 意图指向的目标英雄索引（通过关系指针或边特征连接到对应 `HERO` Token，让网络一眼看出“野猪这回合要撞谁”）。
-
-#### D. `ABILITY` Token（每个可用法术/战术 1 行）
-* 法术 ID / 效果拆解（`EffType + symlog(value) + keywords`）
-* 当前魔力消耗 `present.getAbilityCost(ab)`
-* 是否可施放标志 `canCast`（魔力是否足够）
-
-#### E. `ACTION` Rows（动作空间与掩码）
-1. **掷骰阶段（`ROLLING`）**：输出长度为 $N_H$ 的 `Multi-Binary` 锁定掩码（决定锁住哪几颗英雄骰子重掷其余）+ 1 个“直接确认停止重掷”动作。
-2. **出骰/施法阶段（`TARGETING`）**：每条合法动作带指针 `(source_tok_idx, target_tok_idx)`，包含：
-   * 使用英雄 $i$ 的当前骰子面 -> 指向合法目标 $j$（或 `untargeted`）
-   * 施放法术 $k$ -> 指向合法目标 $j$（或 `untargeted`）
-   * `END_TURN`（结束本回合）
-   * 所有非法或补齐空行在 Softmax 前掩码为 `-inf`。
-
----
-
-## 3. 基于通关统计数据的奖励函数设计
-
-在 `HeadlessBattleTest` 中，我们从 `DungeonStatManager` 实测提取了游戏内置的统计维度，可分为四类：
-
-| 类别 | 游戏内置统计量 | 在 RL 奖励中的角色 |
-| :--- | :--- | :--- |
-| **进度与胜负** | `TotalBattleWinsStat`、`FurthestReachedStat`、`ModeWinStat`、`TotalLossesStat` | **核心奖励主干**（唯一鼓励推进与赢下游戏） |
-| **击杀与阵亡** | `KillsStat` / `TotalKillsStat`、`HeroDeath` / `TotalDeathsStat` | **强局内事件奖励/惩罚**（击杀加分、英雄阵亡扣分） |
-| **战损与有效操作** | `DamageTakenStat`、`BlockedStat`（有效格挡）、`HealingStat`（非溢出治疗）、实际伤害 | **带单场上限与退火的微小稠密助推项** + 血量势能塑形 |
-| **中间资源与效率** | `SpellsCastStat`、获取魔力、`TurnsTakenStat`、`CrossesRolledStat` | **原则上不直接奖励（防双重计费与刷无限）**，仅作诊断监控 |
-
-### 3.1 为什么“实际成功格挡 / 非溢出治疗 / 伤害”可以加，但必须设上限并退火？
-* **早期助推价值**：只奖励“实际抵挡了即将到来的伤害（Effective Block）”、“非溢出治疗（实际恢复的 HP）”和“对敌人造成的伤害”，能在训练最早期给 AI 极清晰的局部梯度（知道打怪、挡致命伤、奶残血是好事），大幅加快前几万步的冷启动速度。
-* **为什么必须防“刷无限”与“双重计费”**：
-  1. 游戏存在“生长+超越”、“顺劈+刷新”等无限循环机制，或者“敌人打一下、我奶一口”的拖延循环。如果过程奖励不封顶，AI 仍可能卡在残局刷分。
-  2. **魔力（Mana）的特殊性**：魔力是中间货币，最终会转化为法术的伤害、格挡或治疗。如果“产魔”和“法术效果”同时给分，属于**双重计费**，可能诱导 AI 优先产魔空转而非直接斩杀。因此**建议不直接奖励获取魔力**（仅在冷启动期如有必要给极小系数并严格封顶，中后期清零）。
-
-### 3.2 推荐的奖励函数公式（兼顾冷启动推进动力与防溢出）
-
-每一步转移 $s_t \xrightarrow{a_t} s_{t+1}$ 的总奖励：
-$$r_t = r^{\text{prog}}_t + r^{\text{event}}_t + r^{\text{dense}}_t + r^{\text{hp}}_t + r^{\text{term}}_t + r^{\text{step}}_t$$
-
-1. **推进奖励 $r^{\text{prog}}_t$**（核心主干）：
-   * 赢下普通战斗：`+0.05`
-   * 赢下 Boss 关（第 4/8/12/16/20 关）：`+0.15`
-2. **局内关键事件 $r^{\text{event}}_t$**（强推荐，且按规则与体型动态区分）：
-   * **击杀/驱逐敌人（按体型 `EntSize` 加权，防召唤刷分）**：每击杀或吓跑（`isFled()`，如劫匪因邻位溢出 > 2 逃跑）1 个敌人，按其 `ent.getSize()` 给分（**仅对开局初始敌人计分，或以初始敌人分值总和作为单场硬上限，后召唤的小怪不额外产分**）：
-     * `small`（小型）：`+0.005`
-     * `reg`（常规）：`+0.015`
-     * `big`（大型）：`+0.03`
-     * `huge`（巨型 / Boss）：`+0.06`
-   * **英雄阵亡**（区分普通半血复活 vs 永久死亡）：
-     * **普通情况（下场半血复活）**：轻量惩罚 `-0.015` / 人（体现本场少一颗骰子与下场半血起步的代价，同时保留“必要时卖掉残血队友强杀 Boss”的战术空间）。
-     * **永久死亡情况（英雄身上持有永久死亡 `Trait`，无论是模式/诅咒自带还是物品赋予）**：重度惩罚 `-0.12` / 人（反映不可逆的永久减员损失）。
-3. **局内稠密助推项 $r^{\text{dense}}_t$**（小系数 + 单场封顶 + 可选后期退火 $\alpha \in [1 \to 0]$）：
-   * **造成有效伤害**：`+0.002 * effective_damage`（仅计算实际扣减的敌方 HP，不奖励普通溢出伤害，避免 AI 把高伤浪费在 1 血怪上；若溢出触发了劫匪逃跑，由上面的“击杀/驱逐敌人 `+0.015`”直接覆盖其收益）
-   * **实际成功格挡**：`+0.002 * effective_blocked`（仅计算实际抵消掉 `incomingDamage` 的部分，空套盾不给分）
-   * **非溢出有效治疗**：`+0.002 * effective_healed`（仅计算实际恢复的 HP，满血空奶不给分；若触发“溢出治疗转伤害”，该部分已自动计入 `damage_dealt`）
-   * **获取魔力**：**默认 `0.0`**（靠法术本身的伤害/格挡/击杀自然体现价值，避免双重计费）
-   * **防溢出硬约束**：单场战斗内 $r^{\text{dense}}$ 的累计总和**硬性封顶**（例如上限 `+0.03`，严格低于直接赢下战斗的 `+0.05`），确保 AI 永远不会为了刷过程分而放弃速胜。
-4. **局内血量势能塑形 $r^{\text{hp}}_t$**（**仅在单场战斗内部生效**，不跨战斗结转）：
-   * **游戏机制约束**：与《杀戮尖塔》不同，本游戏中**存活的残血英雄在下一场战斗会自动回满血**（1 血过关与满血过关在下一场开局等价，唯一跨关惩罚是阵亡英雄半血复活或永久死亡）。
-   * 因此，血量势能函数 $\Phi(s) = c_{\text{hp}} \cdot \frac{1}{N_H} \sum_{i=1}^{N_H} \frac{\max(\text{hp}_i, 0)}{\text{max\_hp}_i}$ **只在单场战斗内部使用，且战斗结束时 $\Phi(\text{BATTLE\_END}) = 0$**（不在跨战斗回满血时产生虚假势能差）。这样 AI 不会为了“把幸存者奶回满血”而拖延斩杀，只专注“保人不死 + 赢下战斗”。
-5. **终局奖励 $r^{\text{term}}_t$**：
-   * 整局通关（`ModeWinStat`）：`+1.0`
-   * 全员阵亡（Loss）或 **触发步数/回合硬上限（防无限流死循环）**：`-0.2`
-6. **时间与死循环兜底 $r^{\text{step}}_t$**：
-   * 单回合动作超过安全阈值（如 64 步）强制结束回合；单场战斗超过 50 回合直接判负；每步加极微小时间惩罚（如 `-0.0002`）迫使 AI 用最短路径斩杀。
-
-### 3.3 辅助监督头（Auxiliary Targets）
-利用游戏统计数据同时训练辅助预测头，大幅加速 Transformer 表征收敛（**移除不适用于本游戏的 `hp_post` 幸存残血头**）：
-* `pwin_logit`：预测整局是否通关（`0/1`）
-* `levels_left`：预测距离通关/失败还能推进几关
-* `non_perma_death_rate`：预测当前战斗结束时**非永久死亡英雄的阵亡率**（直接对应下场半血复活的战损代价；存活英雄下场自动回满血，故不再监督 `hp_post`）
+### 辅助监督头（Auxiliary Heads）
+1. `pwin_logit`（`0.1 * BCE`）：预测当前局/课程段最终胜率。
+2. `levels_left`（`0.05 * MSE`）：预测剩余可推进关卡比例（`/ 20.0`）。
+3. `non_perma_death`（`0.1 * MSE`）：预测当前战斗结束时的非永死英雄阵亡率。
+4. `side_val_pred`（`0.05 * MSE`）：在有效英雄槽位 `hero_valid_mask`（形状 `[B, max_H, 6]`）上拟合引擎静态骰面估值 `hero_sides_base_val`，加速共享骰面表征 `h_sides_proj` 收敛。

@@ -1,4 +1,19 @@
-"""Entity Transformer policy-value network for SND-Net."""
+"""Compact Entity Transformer policy-value network for SND-Net.
+
+Key architectural principles:
+1. Game-Engine AST Primitive Composition (`EffEncoder` + `TriggerEncoder`):
+   Traits, buffs, items, and global modifiers share a single primitive vocabulary
+   (Scope, Timing, Condition, Atomic Op, EffType, Keyword specs) with zero hash
+   collisions and small-variance embedding initialization for rare/unseen items.
+2. Type-Segmented Dense Encoding:
+   Heroes [B, H], Monsters [B, M], Abilities [B, A], and Options [B, O] are encoded
+   only on their active per-type tables (completely skipping empty tables such as
+   Options during combat), then scattered into [B, T, d_model] for FiLM Attention.
+3. Role-Tagged Additive Sub-Encoders & De-Duplicated Die Sides:
+   Eliminates 800+-dim sparse concatenations (`opt_detail_in`, `ab_proj`) and
+   redundant die-face copies (`up_flag_emb` inside `Q(h, s)`, `src_face_feat` in
+   `act_scorer`), cutting input-layer projection/embedding parameters by ~45%.
+"""
 
 from __future__ import annotations
 
@@ -9,30 +24,34 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from snd_net.tokenizer import (
+    GLOBAL_IN_BATTLE_IDX,
+    GLOBAL_REROLLS_IDX,
+    MAX_SIDES,
+    MAX_SLOTS,
     NUM_ABILITY_SCALARS,
     NUM_ACT_PREVIEW,
     NUM_GLOBAL_SCALARS,
     NUM_HERO_SCALARS,
     NUM_MONSTER_SCALARS,
     NUM_OPTION_SCALARS,
-    NUM_OPT_DETAIL_SCALARS,
     NUM_TACTIC_COST_TYPES,
+    NUM_TRIG_CONDS,
+    NUM_TRIG_OPS,
+    NUM_TRIG_SCOPES,
+    NUM_TRIG_WHENS,
 )
 
 
-# 模型规模预设：cpu_test 用于本地轻量验证，rtx4060 对齐 spirenet 用于显卡训练
 @dataclass
 class ModelConfig:
     d_model: int = 128
     n_layers: int = 3
     n_heads: int = 4
     d_ff: int = 512
-    num_eff_types: int = 32
+    num_eff_types: int = 40
     num_keywords: int = 256
     num_hero_cols: int = 32
     num_ent_sizes: int = 8
-    num_traits: int = 512
-    num_modifiers: int = 512
     num_cond_reqs: int = 64
     num_bonus_types: int = 32
     num_allow_types: int = 32
@@ -41,7 +60,7 @@ class ModelConfig:
     @classmethod
     def _apply_meta(cls, cfg: "ModelConfig", meta: dict[str, object] | None) -> "ModelConfig":
         if meta:
-            cfg.num_eff_types = max(32, int(meta["num_eff_types"]) + 2)
+            cfg.num_eff_types = max(40, int(meta["num_eff_types"]) + 2)
             cfg.num_keywords = max(256, int(meta["num_keywords"]) + 2)
             cfg.num_hero_cols = max(32, int(meta["num_hero_cols"]) + 2)
             cfg.num_ent_sizes = max(8, int(meta["num_ent_sizes"]) + 2)
@@ -61,23 +80,40 @@ class ModelConfig:
         return cls._apply_meta(cls(d_model=192, n_layers=4, n_heads=6, d_ff=768), meta)
 
 
-# 共享效果编码器：将任意骰面/意图/法术拆解为 (类型 + 原语组合关键词池化 + 友方极性 + 目标范围 + 线性截断数值)
+def _init_emb(emb: nn.Embedding, std: float = 0.02) -> None:
+    nn.init.normal_(emb.weight, mean=0.0, std=std)
+    if emb.padding_idx is not None:
+        with torch.no_grad():
+            emb.weight[emb.padding_idx].zero_()
+
+
 class EffEncoder(nn.Module):
-    """Encodes an Eff (EffType + value + decomposed Keywords + friendly + targetingType) into d_model."""
+    """Encodes an Eff (EffType + value + primitive-decomposed Keywords + friendly + targetingType) into d_model."""
 
     def __init__(self, cfg: ModelConfig) -> None:
         super().__init__()
         dk = cfg.d_model // 2
         self.eff_emb = nn.Embedding(cfg.num_eff_types, dk, padding_idx=0)
-        self.kw_emb = nn.Embedding(cfg.num_keywords, dk, padding_idx=0)
+        # Small free ID residual (std=0.01) so rare/long-tail keywords are dominated by engine primitive composition
+        self.kw_res_emb = nn.Embedding(cfg.num_keywords, dk, padding_idx=0)
+        self.kw_ref_emb = nn.Embedding(cfg.num_keywords, dk // 2, padding_idx=0)
         self.kw_cond_emb = nn.Embedding(cfg.num_cond_reqs, dk // 2, padding_idx=0)
         self.kw_bonus_emb = nn.Embedding(cfg.num_bonus_types, dk // 2, padding_idx=0)
         self.kw_allow_emb = nn.Embedding(cfg.num_allow_types, dk // 4, padding_idx=0)
-        prim_dim = (dk // 2) + (dk // 2) + 1 + (dk // 2) + (dk // 4) + 1 + dk * 3
-        self.kw_meta_proj = nn.Linear(prim_dim, dk)
+        prim_dim = (dk // 2) + (dk // 2) + 1 + (dk // 2) + (dk // 4) + 1 + (dk // 2) * 3
+        self.kw_meta_proj = nn.Linear(prim_dim, dk, bias=False)
         self.fr_emb = nn.Embedding(2, cfg.d_model // 8)
         self.tgt_emb = nn.Embedding(16, cfg.d_model // 8, padding_idx=0)
         self.proj = nn.Linear(cfg.d_model + 1 + 2 * (cfg.d_model // 8), cfg.d_model)
+
+        _init_emb(self.eff_emb, 0.02)
+        _init_emb(self.kw_res_emb, 0.01)
+        _init_emb(self.kw_ref_emb, 0.02)
+        _init_emb(self.kw_cond_emb, 0.02)
+        _init_emb(self.kw_bonus_emb, 0.02)
+        _init_emb(self.kw_allow_emb, 0.02)
+        _init_emb(self.fr_emb, 0.02)
+        _init_emb(self.tgt_emb, 0.02)
 
         kw_table = torch.zeros(cfg.num_keywords, 10, dtype=torch.long)
         for i, row in enumerate(cfg.kw_specs):
@@ -86,7 +122,7 @@ class EffEncoder(nn.Module):
         self.register_buffer("kw_meta_table", kw_table)
 
     def kw_table(self) -> torch.Tensor:
-        """Compute composed keyword embedding table [num_keywords, d_model // 2]."""
+        """Compute primitive-composed keyword embedding table [num_keywords, d_model // 2]."""
         t = self.kw_meta_table
         cond_e = self.kw_cond_emb(t[:, 0])
         bonus_e = self.kw_bonus_emb(t[:, 1])
@@ -94,11 +130,14 @@ class EffEncoder(nn.Module):
         tgt_req_e = self.kw_cond_emb(t[:, 3])
         allow_e = self.kw_allow_emb(t[:, 4])
         double_act = t[:, 5].float().unsqueeze(-1)
-        meta_e = self.kw_emb(t[:, 6]) + self.kw_emb(t[:, 7])
-        inflict_e = self.kw_emb(t[:, 8])
-        group_e = self.kw_emb(t[:, 9])
-        prim = torch.cat([cond_e, bonus_e, bonus_amt, tgt_req_e, allow_e, double_act, meta_e, inflict_e, group_e], dim=-1)
-        composed = self.kw_emb.weight + F.gelu(self.kw_meta_proj(prim))
+        meta_e = self.kw_ref_emb(t[:, 6]) + self.kw_ref_emb(t[:, 7])
+        inflict_e = self.kw_ref_emb(t[:, 8])
+        group_e = self.kw_ref_emb(t[:, 9])
+        prim = torch.cat(
+            [cond_e, bonus_e, bonus_amt, tgt_req_e, allow_e, double_act, meta_e, inflict_e, group_e],
+            dim=-1,
+        )
+        composed = self.kw_res_emb.weight + self.kw_meta_proj(prim)
         composed = composed.clone()
         composed[0] = 0.0
         return composed
@@ -111,24 +150,111 @@ class EffEncoder(nn.Module):
         kw_mask: torch.Tensor,
         eff_fr: torch.Tensor | None = None,
         eff_tgt: torch.Tensor | None = None,
+        kw_tab: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        valid = (eff_t > 0).unsqueeze(-1)
+        if not valid.any():
+            return torch.zeros(eff_t.shape + (self.proj.out_features,), device=eff_t.device, dtype=eff_v.dtype)
+        tab = kw_tab if kw_tab is not None else self.kw_table()
         te = self.eff_emb(eff_t)
-        ke = F.embedding(kw, self.kw_table(), padding_idx=0)
+        ke = F.embedding(kw, tab, padding_idx=0)
         denom = kw_mask.sum(dim=-1, keepdim=True).clamp(min=1).to(ke.dtype)
         ke_pool = (ke * kw_mask.unsqueeze(-1)).sum(dim=-2) / denom
         if eff_fr is None:
             eff_fr = torch.zeros_like(eff_t)
         if eff_tgt is None:
             eff_tgt = torch.zeros_like(eff_t)
-        fe = self.fr_emb(eff_fr)
-        tge = self.tgt_emb(eff_tgt)
+        fe = self.fr_emb(eff_fr.clamp(0, 1))
+        tge = self.tgt_emb(eff_tgt.clamp(0, 15))
         x = torch.cat([te, ke_pool, eff_v.unsqueeze(-1), fe, tge], dim=-1)
-        return F.gelu(self.proj(x))
+        return F.gelu(self.proj(x)) * valid
 
 
-# Pre-Norm FiLM 条件 Transformer 层：无位置编码，用全局状态调制各实体交互
+class TriggerEncoder(nn.Module):
+    """Shared Game-Engine AST Trigger Primitive Encoder for Hero/Monster/Option traits & Global Modifiers.
+
+    Reuses `EffEncoder` and `EffEncoder.kw_table()` directly so rare curses, items,
+    and monster passives share exact primitive representations with die faces & spells.
+    """
+
+    def __init__(self, cfg: ModelConfig) -> None:
+        super().__init__()
+        d = cfg.d_model
+        dt = d // 8
+        dk = d // 2
+        self.out_dim = dk
+        self.scope_emb = nn.Embedding(NUM_TRIG_SCOPES, dt, padding_idx=0)
+        self.when_emb = nn.Embedding(NUM_TRIG_WHENS, dt, padding_idx=0)
+        self.cond_emb = nn.Embedding(NUM_TRIG_CONDS, dt, padding_idx=0)
+        self.op_emb = nn.Embedding(NUM_TRIG_OPS, d // 4, padding_idx=0)
+        _init_emb(self.scope_emb, 0.02)
+        _init_emb(self.when_emb, 0.02)
+        _init_emb(self.cond_emb, 0.02)
+        _init_emb(self.op_emb, 0.02)
+
+        in_dim = dt * 3 + (d // 4) + dk + MAX_SIDES + 4
+        self.prim_proj = nn.Linear(in_dim, dk)
+        self.emb_eff_proj = nn.Linear(d, dk, bias=False)
+        self.pool_proj = nn.Linear(dk * 2, dk)
+
+    def forward(
+        self,
+        trig_ids: torch.Tensor,
+        trig_sides: torch.Tensor,
+        trig_vals: torch.Tensor,
+        trig_mask: torch.Tensor,
+        eff_enc: EffEncoder,
+        kw_tab: torch.Tensor,
+    ) -> torch.Tensor:
+        """Encode [..., N, *] AST primitives and pool over N into [..., d_model // 2]."""
+        out_shape = trig_mask.shape[:-1] + (self.out_dim,)
+        if not trig_mask.any():
+            return torch.zeros(out_shape, device=trig_ids.device, dtype=trig_vals.dtype)
+
+        scope_e = self.scope_emb(trig_ids[..., 0])
+        when_e = self.when_emb(trig_ids[..., 1])
+        cond_e = self.cond_emb(trig_ids[..., 2])
+        op_e = self.op_emb(trig_ids[..., 3])
+        kw_id = trig_ids[..., 7]
+        kw_e = F.embedding(kw_id, kw_tab, padding_idx=0)
+
+        prim_in = torch.cat(
+            [scope_e, when_e, cond_e, op_e, kw_e, trig_sides, trig_vals[..., :4]],
+            dim=-1,
+        )
+        h = self.prim_proj(prim_in)
+
+        # Evaluate embedded Eff only on flattened active entries that carry eff_t > 0
+        eff_active = trig_mask & (trig_ids[..., 4] > 0)
+        if eff_active.any():
+            act_ids = trig_ids[eff_active]
+            act_vals = trig_vals[eff_active]
+            act_kw = act_ids[:, 7:8]
+            act_kw_m = act_kw > 0
+            emb_eff = eff_enc(
+                act_ids[:, 4],
+                act_vals[:, 4],
+                act_kw,
+                act_kw_m,
+                act_ids[:, 5],
+                act_ids[:, 6],
+                kw_tab=kw_tab,
+            )
+            h = h.clone()
+            h[eff_active] = h[eff_active] + self.emb_eff_proj(emb_eff)
+
+        m = trig_mask.unsqueeze(-1)
+        h = F.gelu(h) * m
+        denom = m.sum(dim=-2).clamp(min=1).to(h.dtype)
+        mean_pool = h.sum(dim=-2) / denom
+        max_pool = h.masked_fill(~m, -1e4).max(dim=-2).values
+        any_m = trig_mask.any(dim=-1, keepdim=True)
+        max_pool = torch.where(any_m, max_pool, torch.zeros_like(max_pool))
+        return F.gelu(self.pool_proj(torch.cat([mean_pool, max_pool], dim=-1))) * any_m
+
+
 class TransformerBlock(nn.Module):
-    """Pre-norm FiLM-conditioned Transformer block (no positional encoding)."""
+    """Pre-norm FiLM-conditioned Transformer block (spatial order comes from slot_emb, not sequence index)."""
 
     def __init__(self, d_model: int, n_heads: int, d_ff: int) -> None:
         super().__init__()
@@ -143,7 +269,6 @@ class TransformerBlock(nn.Module):
         self.film = nn.Linear(d_model, d_model * 2)
 
     def forward(self, x: torch.Tensor, pad_mask: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
-        # pad_mask: True where token is PADDING (ignored by MHA)
         h = self.norm1(x)
         attn_out, _ = self.attn(h, h, h, key_padding_mask=pad_mask, need_weights=False)
         x = x + attn_out
@@ -154,52 +279,65 @@ class TransformerBlock(nn.Module):
         return x
 
 
-# 主体网络：实体编码 -> 多层 Transformer 交互 -> 掷骰头 / 指针动作头 / 价值与辅助头
 class SNDEntityTransformer(nn.Module):
-    """Entity Transformer with Rolling multi-binary head, Pointer action head, and Value + Aux heads."""
+    """Compact Type-Segmented Entity Transformer with 4-step DP Rolling head, Pointer head, and Value/Aux heads."""
 
     def __init__(self, cfg: ModelConfig) -> None:
         super().__init__()
         self.cfg = cfg
         d = cfg.d_model
 
+        # Shared primitive & attribute embeddings
         self.tok_type_emb = nn.Embedding(6, d, padding_idx=0)
         self.eff_enc = EffEncoder(cfg)
+        self.trig_enc = TriggerEncoder(cfg)
         self.col_emb = nn.Embedding(cfg.num_hero_cols, d // 4, padding_idx=0)
         self.size_emb = nn.Embedding(cfg.num_ent_sizes, d // 4, padding_idx=0)
-        self.trait_emb = nn.Embedding(cfg.num_traits + 1, d // 2, padding_idx=0)
-        self.trait_proj = nn.Linear(d // 2 + 4, d // 2)
-        self.mod_emb = nn.Embedding(cfg.num_modifiers + 1, d, padding_idx=0)
+        self.slot_emb = nn.Embedding(MAX_SLOTS + 1, d // 4, padding_idx=0)
+        self.side_pos_emb = nn.Embedding(MAX_SIDES, d // 4)
 
-        # Global encoder (+ zero-init residual modifier pooler for Stage 2 Unfair transfer)
+        _init_emb(self.tok_type_emb, 0.02)
+        _init_emb(self.col_emb, 0.02)
+        _init_emb(self.size_emb, 0.02)
+        _init_emb(self.slot_emb, 0.02)
+        _init_emb(self.side_pos_emb, 0.02)
+
+        # Shared 6-side encoder & masked mean+max pooler (reused across Hero, Monster, and Option!)
+        self.side_proj = nn.Linear(d + d // 4 + d // 2 + 1, d)
+        self.sides_pool_proj = nn.Linear(d * 2, d)
+
+        # 1. Global encoder (+ zero-init residual AST modifier pooler)
         self.global_proj = nn.Linear(NUM_GLOBAL_SCALARS, d)
-        self.mod_residual = nn.Linear(d, d)
+        self.mod_residual = nn.Linear(d // 2, d)
         nn.init.zeros_(self.mod_residual.weight)
         nn.init.zeros_(self.mod_residual.bias)
 
-        # Hero encoder
-        self.side_pos_emb = nn.Embedding(6, d // 4)
-        self.up_flag_emb = nn.Embedding(2, d // 4)
-        self.side_proj = nn.Linear(d + d // 2 + d // 2 + 1, d)
+        # 2. Hero encoder
         self.hero_up_proj = nn.Linear(d, d)
-        self.hero_proj = nn.Linear(NUM_HERO_SCALARS + d // 4 + d // 4 + d + d // 2, d)
+        self.hero_proj = nn.Linear(NUM_HERO_SCALARS + (d // 4) * 3 + d + d // 2, d)
 
-        # Monster encoder
-        self.mon_proj = nn.Linear(NUM_MONSTER_SCALARS + d // 4 + d + d // 2, d)
+        # 3. Monster encoder (now includes full 6-side distribution + spatial slot_emb!)
+        self.mon_proj = nn.Linear(NUM_MONSTER_SCALARS + (d // 4) * 2 + d + d + d // 2, d)
         self.mon_tgt_proj = nn.Linear(d, d)
 
-        # Ability & Option encoders
-        self.ab_proj = nn.Linear(NUM_ABILITY_SCALARS + d * 4, d)
+        # 4. Ability encoder (role-tagged additive composition in R^d instead of 4*d sparse concat)
+        self.ab_role_emb = nn.Embedding(3, d)
+        _init_emb(self.ab_role_emb, 0.02)
+        self.ab_proj = nn.Linear(NUM_ABILITY_SCALARS + d, d)
         self.ab_cost_heroes_proj = nn.Linear(d, d)
-        self.opt_proj = nn.Linear(NUM_OPTION_SCALARS + d // 4, d)
+
+        # 5. Option encoder (modular additive composition in R^d, skipped completely when max_O == 0)
         self.opt_ctype_emb = nn.Embedding(16, d // 4, padding_idx=0)
-        opt_detail_dim = NUM_OPT_DETAIL_SCALARS + 1 + (1 + NUM_TACTIC_COST_TYPES) + d // 4 + d + d // 2 + d // 2 + d + d
-        self.opt_detail_in = nn.Linear(opt_detail_dim, d)
-        self.opt_detail_out = nn.Linear(d, d)
-        nn.init.zeros_(self.opt_detail_out.weight)
-        nn.init.zeros_(self.opt_detail_out.bias)
-        self.opt_mod_mask_proj = nn.Linear(6, d)
-        self.opt_target_sides_proj = nn.Linear(d, d)
+        _init_emb(self.opt_ctype_emb, 0.02)
+        self.opt_proj = nn.Linear(NUM_OPTION_SCALARS + (d // 4) * 2, d)
+        self.opt_hero2_proj = nn.Linear(d, d, bias=False)
+        self.opt_mod_mask_proj = nn.Linear(MAX_SIDES, d, bias=False)
+        self.opt_target_sides_proj = nn.Linear(d, d, bias=False)
+        self.opt_sides_proj = nn.Linear(d, d, bias=False)
+        self.opt_trig_proj = nn.Linear(d // 2, d, bias=False)
+        self.opt_kw_proj = nn.Linear(d // 2, d, bias=False)
+        self.opt_ab_proj = nn.Linear(d + 1 + (1 + NUM_TACTIC_COST_TYPES), d, bias=False)
+        self.opt_fuse = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, d), nn.GELU())
 
         # Transformer trunk
         self.blocks = nn.ModuleList(
@@ -207,7 +345,7 @@ class SNDEntityTransformer(nn.Module):
         )
         self.final_norm = nn.LayerNorm(d)
 
-        # Rolling head (Q-based expectation comparison + zero-init residual heads)
+        # Rolling head (4-step optimal stopping DP + zero-init residual heads)
         self.face_scorer = nn.Sequential(
             nn.Linear(d * 2, d),
             nn.GELU(),
@@ -226,240 +364,363 @@ class SNDEntityTransformer(nn.Module):
         nn.init.zeros_(self.roll_lock_res.weight)
         nn.init.zeros_(self.roll_lock_res.bias)
 
-        # Action pointer head (with current die-face feature for USE_DIE + 1-step preview scalars)
+        # Action pointer head (de-duplicated: src_feat already carries hero_up_eff)
         self.act_kind_emb = nn.Embedding(8, d // 2)
+        _init_emb(self.act_kind_emb, 0.02)
         self.act_scorer = nn.Sequential(
-            nn.Linear(d * 3 + d // 2 + NUM_ACT_PREVIEW, d),
+            nn.Linear(d * 2 + d // 2 + NUM_ACT_PREVIEW, d),
             nn.GELU(),
             nn.Linear(d, 1),
         )
-        # Learnable weight on static item die-face delta prior (NN can freely scale/flip it)
         self.item_prior_alpha = nn.Parameter(torch.tensor(1.0))
 
-        # Value & auxiliary heads (from GLOBAL token)
+        # Value & auxiliary heads (from GLOBAL token & Hero sides)
         self.value_head = nn.Sequential(nn.Linear(d, d), nn.GELU(), nn.Linear(d, 1))
         self.pwin_head = nn.Linear(d, 1)
         self.levels_left_head = nn.Linear(d, 1)
         self.non_perma_death_head = nn.Linear(d, 1)
         self.side_val_aux_head = nn.Linear(d, 1)
 
-    def _pool_traits(self, traits: torch.Tensor, trait_vals: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
-        te = self.trait_emb(traits)
-        emb = F.gelu(self.trait_proj(torch.cat([te, trait_vals], dim=-1)))
-        denom = mask.sum(dim=-1, keepdim=True).clamp(min=1).to(emb.dtype)
-        return (emb * mask.unsqueeze(-1)).sum(dim=-2) / denom
+    def _encode_sides(
+        self,
+        sides_t: torch.Tensor,
+        sides_v: torch.Tensor,
+        sides_kw: torch.Tensor,
+        sides_kw_mask: torch.Tensor,
+        sides_fr: torch.Tensor,
+        sides_tgt: torch.Tensor,
+        kw_tab: torch.Tensor,
+        sides_orig_t: torch.Tensor | None = None,
+        sides_orig_v: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Encode 6 intrinsic die faces [..., 6, d_model] without leaking current-up bias."""
+        d = self.cfg.d_model
+        valid = (sides_t > 0).unsqueeze(-1)
+        if not valid.any():
+            return torch.zeros(sides_t.shape + (d,), device=sides_t.device, dtype=sides_v.dtype)
+
+        side_enc = self.eff_enc(sides_t, sides_v, sides_kw, sides_kw_mask, sides_fr, sides_tgt, kw_tab=kw_tab)
+        pos_idx = torch.arange(MAX_SIDES, device=sides_t.device)
+        pos_view_shape = (1,) * (sides_t.dim() - 1) + (MAX_SIDES,)
+        pos_e = self.side_pos_emb(pos_idx).view(*pos_view_shape, d // 4).expand(*sides_t.shape, d // 4)
+
+        if sides_orig_t is not None and sides_orig_v is not None:
+            orig_t_e = self.eff_enc.eff_emb(sides_orig_t)
+            orig_v = sides_orig_v.unsqueeze(-1)
+        else:
+            orig_t_e = torch.zeros(sides_t.shape + (d // 2,), device=sides_t.device, dtype=side_enc.dtype)
+            orig_v = torch.zeros(sides_t.shape + (1,), device=sides_t.device, dtype=side_enc.dtype)
+
+        feat = torch.cat([side_enc, pos_e, orig_t_e, orig_v], dim=-1)
+        return F.gelu(self.side_proj(feat)) * valid
+
+    def _pool_sides(self, sides_emb: torch.Tensor, sides_t: torch.Tensor) -> torch.Tensor:
+        """Masked mean + max pooling over valid die faces [..., 6, d] -> [..., d]."""
+        m = (sides_t > 0).unsqueeze(-1)
+        if not m.any():
+            return torch.zeros(sides_t.shape[:-1] + (sides_emb.shape[-1],), device=sides_emb.device, dtype=sides_emb.dtype)
+        denom = m.sum(dim=-2).clamp(min=1).to(sides_emb.dtype)
+        mean_pool = (sides_emb * m).sum(dim=-2) / denom
+        max_pool = sides_emb.masked_fill(~m, -1e4).max(dim=-2).values
+        any_m = (sides_t > 0).any(dim=-1, keepdim=True)
+        max_pool = torch.where(any_m, max_pool, torch.zeros_like(max_pool))
+        return F.gelu(self.sides_pool_proj(torch.cat([mean_pool, max_pool], dim=-1))) * any_m
 
     def encode_tokens(
         self, batch: dict[str, torch.Tensor]
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        B, T = batch["tok_type"].shape
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        B, max_T = batch["tok_type"].shape
         d = self.cfg.d_model
         device = batch["tok_type"].device
+        kw_tab = self.eff_enc.kw_table()
 
-        # 1. 全局 Token 编码（含为二阶段不公模式预留的零初始化词缀残差）
+        # 1. Global Token
         g = F.gelu(self.global_proj(batch["global_vec"]))
-        mod_e = self.mod_emb(batch["mod_ids"])
-        mod_m = batch["mod_mask"].unsqueeze(-1)
-        mod_denom = mod_m.sum(dim=1).clamp(min=1).to(mod_e.dtype)
-        mod_pool = (mod_e * mod_m).sum(dim=1) / mod_denom
+        mod_pool = self.trig_enc(
+            batch["mod_trig_ids"],
+            batch["mod_trig_sides"],
+            batch["mod_trig_vals"],
+            batch["mod_trig_mask"],
+            self.eff_enc,
+            kw_tab,
+        )
         g = g + self.mod_residual(mod_pool)
 
-        # 2. 英雄 Token 编码（基础属性 + 6 个骰面均值池化 + 朝上面标记 + 可恢复原面 + 特质池化）
-        side_enc = self.eff_enc(
+        # 2. Hero Tokens [B, max_H, d]
+        max_H = batch["hero_tok_indices"].shape[1]
+        h_sides_proj = self._encode_sides(
             batch["hero_sides_t"],
             batch["hero_sides_v"],
             batch["hero_sides_kw"],
             batch["hero_sides_kw_mask"],
             batch["hero_sides_fr"],
             batch["hero_sides_tgt"],
-        )  # [B, T, 6, d]
-        side_idx = torch.arange(6, device=device).view(1, 1, 6).expand(B, T, 6)
-        is_up = (side_idx == batch["hero_up_idx"].unsqueeze(-1)).long()
-        orig_t_emb = self.eff_enc.eff_emb(batch["hero_sides_orig_t"])
-        orig_v = batch["hero_sides_orig_v"].unsqueeze(-1)
-        side_feat = torch.cat([side_enc, self.side_pos_emb(side_idx), self.up_flag_emb(is_up), orig_t_emb, orig_v], dim=-1)
-        side_proj_out = F.gelu(self.side_proj(side_feat))  # [B, T, 6, d]
-        hero_sides_pool = side_proj_out.mean(dim=2)  # [B, T, d]
-        up_gather = batch["hero_up_idx"].view(B, T, 1, 1).expand(-1, -1, 1, d)
-        hero_up_eff = torch.gather(side_proj_out, 2, up_gather).squeeze(2)  # [B, T, d] 无稀释的当前朝上面(含原面提示)
-        hero_traits_pool = self._pool_traits(batch["hero_traits"], batch["hero_trait_vals"], batch["hero_trait_mask"])
+            kw_tab,
+            batch["hero_sides_orig_t"],
+            batch["hero_sides_orig_v"],
+        )  # [B, max_H, 6, d]
+        h_sides_pool = self._pool_sides(h_sides_proj, batch["hero_sides_t"])  # [B, max_H, d]
+
+        up_gather = batch["hero_up_idx"].view(B, max_H, 1, 1).expand(-1, -1, 1, d)
+        in_battle = (batch["global_vec"][:, GLOBAL_IN_BATTLE_IDX] > 0.5).view(B, 1, 1)
+        up_active = batch["hero_alive_mask"].unsqueeze(-1) & in_battle
+        hero_up_eff = torch.gather(h_sides_proj, 2, up_gather).squeeze(2) * up_active  # [B, max_H, d]
+
+        h_trig_pool = self.trig_enc(
+            batch["hero_trig_ids"],
+            batch["hero_trig_sides"],
+            batch["hero_trig_vals"],
+            batch["hero_trig_mask"],
+            self.eff_enc,
+            kw_tab,
+        )
         hero_in = torch.cat(
             [
                 batch["hero_scalars"],
                 self.col_emb(batch["hero_col"]),
                 self.size_emb(batch["hero_size"]),
-                hero_sides_pool,
-                hero_traits_pool,
+                self.slot_emb(batch["hero_slot"]),
+                h_sides_pool,
+                h_trig_pool,
             ],
             dim=-1,
         )
-        h_tok = F.gelu(self.hero_proj(hero_in)) + self.hero_up_proj(hero_up_eff)
+        h_tok = (F.gelu(self.hero_proj(hero_in)) + self.hero_up_proj(hero_up_eff)) * batch["hero_valid_mask"].unsqueeze(-1)
 
-        # 3. 怪物 Token 编码（基础属性 + 当前意图 + 特质 + 多目标受击英雄指针聚合）
-        mon_up = self.eff_enc(
-            batch["mon_up_t"],
-            batch["mon_up_v"],
-            batch["mon_up_kw"],
-            batch["mon_up_kw_mask"],
-            batch["mon_up_fr"],
-            batch["mon_up_tgt"],
-        )
-        mon_traits_pool = self._pool_traits(batch["mon_traits"], batch["mon_trait_vals"], batch["mon_trait_mask"])
-        mon_in = torch.cat(
-            [batch["mon_scalars"], self.size_emb(batch["mon_size"]), mon_up, mon_traits_pool],
-            dim=-1,
-        )
-        m_tok = F.gelu(self.mon_proj(mon_in))
-        mt_idx = batch["mon_tgt_toks"]  # [B, T, K]
-        mt_flat = mt_idx.view(B, -1).unsqueeze(-1).expand(-1, -1, d)
-        mt_feats = torch.gather(h_tok, 1, mt_flat).view(B, T, -1, d)
-        mt_mask = batch["mon_tgt_mask"].unsqueeze(-1)
-        mt_denom = mt_mask.sum(dim=2).clamp(min=1).to(mt_feats.dtype)
-        mt_pool = (mt_feats * mt_mask).sum(dim=2) / mt_denom
-        m_tok = m_tok + self.mon_tgt_proj(mt_pool) * mt_mask.any(dim=2)
-
-        # 4. 法术与战后选项 Token 编码（含 Or 双分支、Bonus 副效果及战术消耗英雄聚合）
-        ab_eff = self.eff_enc(
-            batch["ab_t"], batch["ab_v"], batch["ab_kw"], batch["ab_kw_mask"], batch["ab_fr"], batch["ab_tgt"]
-        )
-        ab_or_f = self.eff_enc(
-            batch["ab_or_f_t"], batch["ab_or_f_v"], batch["ab_or_f_kw"], batch["ab_or_f_kw_mask"],
-            batch["ab_or_f_fr"], batch["ab_or_f_tgt"],
-        ) * (batch["ab_or_f_t"] > 0).unsqueeze(-1)
-        ab_or_t = self.eff_enc(
-            batch["ab_or_t_t"], batch["ab_or_t_v"], batch["ab_or_t_kw"], batch["ab_or_t_kw_mask"],
-            batch["ab_or_t_fr"], batch["ab_or_t_tgt"],
-        ) * (batch["ab_or_t_t"] > 0).unsqueeze(-1)
-        ab_bonus = self.eff_enc(
-            batch["ab_bonus_t"], batch["ab_bonus_v"], batch["ab_bonus_kw"], batch["ab_bonus_kw_mask"],
-            batch["ab_bonus_fr"], batch["ab_bonus_tgt"],
-        ) * (batch["ab_bonus_t"] > 0).unsqueeze(-1)
-        a_tok = F.gelu(self.ab_proj(torch.cat([batch["ab_scalars"], ab_eff, ab_or_f, ab_or_t, ab_bonus], dim=-1)))
-        c_idx = batch["ab_cost_toks"]  # [B, T, K]
-        c_flat = c_idx.view(B, -1).unsqueeze(-1).expand(-1, -1, d)
-        c_feats = torch.gather(hero_up_eff, 1, c_flat).view(B, T, -1, d)
-        c_mask = batch["ab_cost_mask"].unsqueeze(-1)
-        c_pool = (c_feats * c_mask).sum(dim=2)
-        a_tok = a_tok + self.ab_cost_heroes_proj(c_pool) * (c_mask.any(dim=2))
-
-        # Option tokens
-        opt_in = torch.cat([batch["opt_scalars"], self.col_emb(batch["opt_col"])], dim=-1)
-        o_tok = F.gelu(self.opt_proj(opt_in))
-        opt_h_idx = batch["opt_hero_tok"].unsqueeze(-1).expand(-1, -1, d)
-        opt_h = torch.gather(h_tok, 1, opt_h_idx) * (batch["opt_hero_tok"] > 0).unsqueeze(-1)
-        opt_h_sides = torch.gather(
-            side_proj_out, 1, batch["opt_hero_tok"].view(B, T, 1, 1).expand(-1, -1, 6, d)
-        ) * (batch["opt_hero_tok"] > 0).view(B, T, 1, 1)
-        m_mask = batch["opt_mod_side_mask"].unsqueeze(-1)
-        m_denom = m_mask.sum(dim=2).clamp(min=1.0)
-        opt_target_sides = ((opt_h_sides * m_mask).sum(dim=2) / m_denom) * m_mask.any(dim=2)
-        o_tok = o_tok + opt_h + self.opt_mod_mask_proj(batch["opt_mod_side_mask"]) + self.opt_target_sides_proj(opt_target_sides)
-        opt_side_enc = self.eff_enc(
-            batch["opt_sides_t"],
-            batch["opt_sides_v"],
-            batch["opt_sides_kw"],
-            batch["opt_sides_kw_mask"],
-            batch["opt_sides_fr"],
-            batch["opt_sides_tgt"],
-        )
-        opt_side_idx = torch.arange(6, device=device).view(1, 1, 6).expand(B, T, 6)
-        opt_up_zero = torch.zeros_like(opt_side_idx)
-        opt_orig_zero_t = torch.zeros_like(opt_side_idx)
-        opt_orig_zero_v = torch.zeros((B, T, 6, 1), device=device, dtype=opt_side_enc.dtype)
-        opt_side_feat = torch.cat(
-            [opt_side_enc, self.side_pos_emb(opt_side_idx), self.up_flag_emb(opt_up_zero), self.eff_enc.eff_emb(opt_orig_zero_t), opt_orig_zero_v],
-            dim=-1,
-        )
-        opt_side_proj = F.gelu(self.side_proj(opt_side_feat))
-        opt_side_mask = (batch["opt_sides_t"] > 0).unsqueeze(-1)
-        opt_side_denom = opt_side_mask.sum(dim=2).clamp(min=1).to(opt_side_proj.dtype)
-        opt_sides_pool = ((opt_side_proj * opt_side_mask).sum(dim=2) / opt_side_denom) * opt_side_mask.any(dim=2)
-        opt_traits_pool = self._pool_traits(batch["opt_traits"], batch["opt_trait_vals"], batch["opt_trait_mask"])
-        opt_kw_e = F.embedding(batch["opt_kw"], self.eff_enc.kw_table(), padding_idx=0)
-        opt_kw_m = batch["opt_kw_mask"].unsqueeze(-1)
-        opt_kw_pool = (opt_kw_e * opt_kw_m).sum(dim=-2) / opt_kw_m.sum(dim=-2).clamp(min=1).to(opt_kw_e.dtype)
-        opt_mod_e = self.mod_emb(batch["opt_mods"])
-        opt_mod_m = batch["opt_mod_mask"].unsqueeze(-1)
-        opt_mod_pool = (opt_mod_e * opt_mod_m).sum(dim=-2) / opt_mod_m.sum(dim=-2).clamp(min=1).to(opt_mod_e.dtype)
-        opt_ab_eff = self.eff_enc(
-            batch["opt_ab_t"], batch["opt_ab_v"], batch["opt_ab_kw"], batch["opt_ab_kw_mask"],
-            batch["opt_ab_fr"], batch["opt_ab_tgt"],
-        ) * batch["opt_detail_scalars"][:, :, 4:5]
-        opt_detail_vec = torch.cat(
-            [
-                batch["opt_detail_scalars"],
-                batch["opt_ab_cost"].unsqueeze(-1),
-                batch["opt_ab_tactic_costs"] * batch["opt_detail_scalars"][:, :, 4:5],
-                self.opt_ctype_emb(batch["opt_ctype"]),
-                opt_sides_pool,
-                opt_traits_pool,
-                opt_kw_pool,
-                opt_mod_pool,
-                opt_ab_eff,
-            ],
-            dim=-1,
-        )
-        o_tok = o_tok + self.opt_detail_out(F.gelu(self.opt_detail_in(opt_detail_vec)))
-
-        # 5. 拼装变长实体序列并送入多层 FiLM Transformer
-        tt = batch["tok_type"]
-        x = torch.zeros((B, T, d), device=device, dtype=h_tok.dtype)
+        # Scatter into unified sequence x [B, max_T, d]
+        x = torch.zeros((B, max_T, d), device=device, dtype=g.dtype)
         x[:, 0] = g
-        x = torch.where((tt == 2).unsqueeze(-1), h_tok, x)
-        x = torch.where((tt == 3).unsqueeze(-1), m_tok, x)
-        x = torch.where((tt == 4).unsqueeze(-1), a_tok, x)
-        x = torch.where((tt == 5).unsqueeze(-1), o_tok, x)
-        x = x + self.tok_type_emb(tt)
+        b_grid = torch.arange(B, device=device).unsqueeze(1)
 
+        h_valid = batch["hero_valid_mask"]
+        if h_valid.any():
+            x[b_grid.expand_as(h_valid)[h_valid], batch["hero_tok_indices"][h_valid]] = h_tok[h_valid]
+
+        # 3. Monster Tokens [B, max_M, d] (skipped if max_M == 0)
+        m_valid = batch["mon_valid_mask"]
+        max_M = m_valid.shape[1]
+        if max_M > 0 and m_valid.any():
+            mon_up = self.eff_enc(
+                batch["mon_up_t"],
+                batch["mon_up_v"],
+                batch["mon_up_kw"],
+                batch["mon_up_kw_mask"],
+                batch["mon_up_fr"],
+                batch["mon_up_tgt"],
+                kw_tab=kw_tab,
+            )
+            m_sides_proj = self._encode_sides(
+                batch["mon_sides_t"],
+                batch["mon_sides_v"],
+                batch["mon_sides_kw"],
+                batch["mon_sides_kw_mask"],
+                batch["mon_sides_fr"],
+                batch["mon_sides_tgt"],
+                kw_tab,
+            )
+            m_sides_pool = self._pool_sides(m_sides_proj, batch["mon_sides_t"])
+            m_trig_pool = self.trig_enc(
+                batch["mon_trig_ids"],
+                batch["mon_trig_sides"],
+                batch["mon_trig_vals"],
+                batch["mon_trig_mask"],
+                self.eff_enc,
+                kw_tab,
+            )
+            mon_in = torch.cat(
+                [
+                    batch["mon_scalars"],
+                    self.size_emb(batch["mon_size"]),
+                    self.slot_emb(batch["mon_slot"]),
+                    mon_up,
+                    m_sides_pool,
+                    m_trig_pool,
+                ],
+                dim=-1,
+            )
+            m_tok = F.gelu(self.mon_proj(mon_in))
+            if batch["mon_tgt_mask"].any():
+                # Hero token indices are 1 + hero_idx -> map directly to [0 .. max_H-1]
+                mt_h_idx = (batch["mon_tgt_toks"] - 1).clamp(min=0, max=max_H - 1)  # [B, max_M, K]
+                mt_flat = mt_h_idx.view(B, -1).unsqueeze(-1).expand(-1, -1, d)
+                mt_feats = torch.gather(h_tok, 1, mt_flat).view(B, max_M, -1, d)
+                mt_mask = batch["mon_tgt_mask"].unsqueeze(-1)
+                mt_denom = mt_mask.sum(dim=2).clamp(min=1).to(mt_feats.dtype)
+                mt_pool = (mt_feats * mt_mask).sum(dim=2) / mt_denom
+                m_tok = m_tok + self.mon_tgt_proj(mt_pool) * mt_mask.any(dim=2)
+            x[b_grid.expand_as(m_valid)[m_valid], batch["mon_tok_indices"][m_valid]] = m_tok[m_valid]
+
+        # 4. Ability Tokens [B, max_Ab, d] (skipped if max_Ab == 0)
+        ab_valid = batch["ab_valid_mask"]
+        max_Ab = ab_valid.shape[1]
+        if max_Ab > 0 and ab_valid.any():
+            ab_eff = self.eff_enc(
+                batch["ab_t"], batch["ab_v"], batch["ab_kw"], batch["ab_kw_mask"],
+                batch["ab_fr"], batch["ab_tgt"], kw_tab=kw_tab,
+            )
+            for role_i, prefix in enumerate(("ab_or_f", "ab_or_t", "ab_bonus")):
+                rt = batch[f"{prefix}_t"]
+                if (rt > 0).any():
+                    r_eff = self.eff_enc(
+                        rt, batch[f"{prefix}_v"], batch[f"{prefix}_kw"], batch[f"{prefix}_kw_mask"],
+                        batch[f"{prefix}_fr"], batch[f"{prefix}_tgt"], kw_tab=kw_tab,
+                    )
+                    role_tag = self.ab_role_emb.weight[role_i].view(1, 1, d)
+                    ab_eff = ab_eff + (r_eff + role_tag) * (rt > 0).unsqueeze(-1)
+            a_tok = F.gelu(self.ab_proj(torch.cat([batch["ab_scalars"], ab_eff], dim=-1)))
+            if batch["ab_cost_mask"].any():
+                c_h_idx = (batch["ab_cost_toks"] - 1).clamp(min=0, max=max_H - 1)
+                c_flat = c_h_idx.view(B, -1).unsqueeze(-1).expand(-1, -1, d)
+                c_feats = torch.gather(hero_up_eff, 1, c_flat).view(B, max_Ab, -1, d)
+                c_mask = batch["ab_cost_mask"].unsqueeze(-1)
+                c_pool = (c_feats * c_mask).sum(dim=2)
+                a_tok = a_tok + self.ab_cost_heroes_proj(c_pool) * c_mask.any(dim=2)
+            x[b_grid.expand_as(ab_valid)[ab_valid], batch["ab_tok_indices"][ab_valid]] = a_tok[ab_valid]
+
+        # 5. Option Tokens [B, max_O, d] (0 FLOPs during combat when max_O == 0!)
+        opt_valid = batch["opt_valid_mask"]
+        max_O = opt_valid.shape[1]
+        if max_O > 0 and opt_valid.any():
+            opt_in = torch.cat(
+                [
+                    batch["opt_scalars"],
+                    self.col_emb(batch["opt_col"]),
+                    self.opt_ctype_emb(batch["opt_ctype"]),
+                ],
+                dim=-1,
+            )
+            o_tok = F.gelu(self.opt_proj(opt_in))
+
+            # Target hero / swapped hero & modified die-face alignment
+            has_h1 = batch["opt_hero_tok"] > 0
+            if has_h1.any():
+                oh_idx = (batch["opt_hero_tok"] - 1).clamp(min=0, max=max_H - 1)
+                opt_h = torch.gather(h_tok, 1, oh_idx.unsqueeze(-1).expand(-1, -1, d)) * has_h1.unsqueeze(-1)
+                o_tok = o_tok + opt_h
+                if (batch["opt_mod_side_mask"] > 0).any():
+                    oh_sides = torch.gather(
+                        h_sides_proj, 1, oh_idx.view(B, max_O, 1, 1).expand(-1, -1, MAX_SIDES, d)
+                    ) * has_h1.view(B, max_O, 1, 1)
+                    m_mask = batch["opt_mod_side_mask"].unsqueeze(-1)
+                    m_denom = m_mask.sum(dim=2).clamp(min=1.0)
+                    opt_tgt_sides = ((oh_sides * m_mask).sum(dim=2) / m_denom) * m_mask.any(dim=2)
+                    o_tok = o_tok + self.opt_target_sides_proj(opt_tgt_sides)
+
+            if (batch["opt_mod_side_mask"] > 0).any():
+                o_tok = o_tok + self.opt_mod_mask_proj(batch["opt_mod_side_mask"])
+
+            has_h2 = batch["opt_hero2_tok"] > 0
+            if has_h2.any():
+                oh2_idx = (batch["opt_hero2_tok"] - 1).clamp(min=0, max=max_H - 1)
+                opt_h2 = torch.gather(h_tok, 1, oh2_idx.unsqueeze(-1).expand(-1, -1, d)) * has_h2.unsqueeze(-1)
+                o_tok = o_tok + self.opt_hero2_proj(opt_h2)
+
+            if (batch["opt_sides_t"] > 0).any():
+                o_sides_proj = self._encode_sides(
+                    batch["opt_sides_t"],
+                    batch["opt_sides_v"],
+                    batch["opt_sides_kw"],
+                    batch["opt_sides_kw_mask"],
+                    batch["opt_sides_fr"],
+                    batch["opt_sides_tgt"],
+                    kw_tab,
+                )
+                o_sides_pool = self._pool_sides(o_sides_proj, batch["opt_sides_t"])
+                o_tok = o_tok + self.opt_sides_proj(o_sides_pool)
+
+            if batch["opt_trig_mask"].any():
+                o_trig_pool = self.trig_enc(
+                    batch["opt_trig_ids"],
+                    batch["opt_trig_sides"],
+                    batch["opt_trig_vals"],
+                    batch["opt_trig_mask"],
+                    self.eff_enc,
+                    kw_tab,
+                )
+                o_tok = o_tok + self.opt_trig_proj(o_trig_pool)
+
+            if batch["opt_kw_mask"].any():
+                okw_e = F.embedding(batch["opt_kw"], kw_tab, padding_idx=0)
+                okw_m = batch["opt_kw_mask"].unsqueeze(-1)
+                okw_pool = (okw_e * okw_m).sum(dim=-2) / okw_m.sum(dim=-2).clamp(min=1).to(okw_e.dtype)
+                o_tok = o_tok + self.opt_kw_proj(okw_pool) * okw_m.any(dim=-2)
+
+            if (batch["opt_ab_t"] > 0).any():
+                o_ab_eff = self.eff_enc(
+                    batch["opt_ab_t"], batch["opt_ab_v"], batch["opt_ab_kw"], batch["opt_ab_kw_mask"],
+                    batch["opt_ab_fr"], batch["opt_ab_tgt"], kw_tab=kw_tab,
+                )
+                has_ab = (batch["opt_ab_t"] > 0).unsqueeze(-1)
+                o_ab_in = torch.cat(
+                    [o_ab_eff, batch["opt_ab_cost"].unsqueeze(-1), batch["opt_ab_tactic_costs"]],
+                    dim=-1,
+                )
+                o_tok = o_tok + self.opt_ab_proj(o_ab_in) * has_ab
+
+            o_tok = o_tok + self.opt_fuse(o_tok)
+            x[b_grid.expand_as(opt_valid)[opt_valid], batch["opt_tok_indices"][opt_valid]] = o_tok[opt_valid]
+
+        # 6. Type embeddings + FiLM Transformer Trunk
+        x = x + self.tok_type_emb(batch["tok_type"])
         pad_mask = ~batch["tok_mask"]
         for blk in self.blocks:
             x = blk(x, pad_mask, g)
         x = self.final_norm(x)
-        return x, x[:, 0], side_proj_out, hero_up_eff
+        return x, x[:, 0], h_sides_proj
 
     def forward(self, batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-        x, g_out, side_proj_out, hero_up_eff = self.encode_tokens(batch)
+        x, g_out, h_sides_proj = self.encode_tokens(batch)
         d = self.cfg.d_model
-        B, max_H = batch["hero_tok_indices"].shape
+        B, max_T, _ = x.shape
+        max_H = batch["hero_tok_indices"].shape[1]
 
-        # 输出头 A：基于逐面价值 Q(h, s) 与重掷期望对比的掷骰停骰/锁骰头
-        h_idx = batch["hero_tok_indices"].unsqueeze(-1).expand(-1, -1, d)
-        h_feats = torch.gather(x, 1, h_idx)  # [B, max_H, d]
-        side_idx = batch["hero_tok_indices"].view(B, max_H, 1, 1).expand(-1, -1, 6, d)
-        h_sides_emb = torch.gather(side_proj_out, 1, side_idx)  # [B, max_H, 6, d]
-        h_sides_base = torch.gather(batch["hero_sides_base_val"], 1, batch["hero_tok_indices"].unsqueeze(-1).expand(-1, -1, 6))
-        h_up_idx = torch.gather(batch["hero_up_idx"], 1, batch["hero_tok_indices"])  # [B, max_H]
+        # Head A: 4-step optimal-stopping DP Rolling head over intrinsic die faces Q(h, s)
+        h_gather_idx = batch["hero_tok_indices"].clamp(0, max_T - 1).unsqueeze(-1).expand(-1, -1, d)
+        h_feats = torch.gather(x, 1, h_gather_idx) * batch["hero_valid_mask"].unsqueeze(-1)  # [B, max_H, d]
 
         q_net = self.face_scorer(
-            torch.cat([h_feats.unsqueeze(2).expand(-1, -1, 6, -1), h_sides_emb], dim=-1)
+            torch.cat([h_feats.unsqueeze(2).expand(-1, -1, MAX_SIDES, -1), h_sides_proj], dim=-1)
         ).squeeze(-1)  # [B, max_H, 6]
         face_alpha = torch.clamp(self.face_prior_alpha, 0.0, 2.0)
-        q_face = face_alpha * h_sides_base + q_net  # [B, max_H, 6]
-        v_1 = q_face.mean(dim=-1)  # [B, max_H]
-        v_2 = torch.maximum(q_face, v_1.unsqueeze(-1)).mean(dim=-1)  # [B, max_H]
-        rerolls = (batch["global_vec"][:, 10] * 2.0).round()
-        v_reroll = torch.where((rerolls >= 2.0).unsqueeze(-1), v_2, v_1)
-        q_cur = torch.gather(q_face, 2, h_up_idx.unsqueeze(-1)).squeeze(-1)  # [B, max_H]
+        q_face = face_alpha * batch["hero_sides_base_val"] + q_net  # [B, max_H, 6]
+
+        v_1 = q_face.mean(dim=-1)
+        v_2 = torch.maximum(q_face, v_1.unsqueeze(-1)).mean(dim=-1)
+        v_3 = torch.maximum(q_face, v_2.unsqueeze(-1)).mean(dim=-1)
+        v_4 = torch.maximum(q_face, v_3.unsqueeze(-1)).mean(dim=-1)
+        rerolls = (batch["global_vec"][:, GLOBAL_REROLLS_IDX] * 2.0).round()
+        v_reroll = torch.where(
+            (rerolls >= 4.0).unsqueeze(-1),
+            v_4,
+            torch.where(
+                (rerolls >= 3.0).unsqueeze(-1),
+                v_3,
+                torch.where((rerolls >= 2.0).unsqueeze(-1), v_2, v_1),
+            ),
+        )
+        q_cur = torch.gather(q_face, 2, batch["hero_up_idx"].unsqueeze(-1)).squeeze(-1)  # [B, max_H]
 
         tau = F.softplus(self.roll_tau_raw) + 0.1
         beta = F.softplus(self.roll_beta_raw) + 0.1
         lock_logits = tau * (q_cur - v_reroll) + self.roll_lock_res(h_feats).squeeze(-1)  # [B, max_H]
-        reroll_gain = (F.relu(v_reroll - q_cur) * batch["hero_alive_mask"].float()).sum(dim=-1)  # [B]
+        reroll_elig = batch["hero_reroll_mask"].float()
+        reroll_gain = (F.relu(v_reroll - q_cur) * reroll_elig).sum(dim=-1)  # [B]
         stop_logit = self.roll_stop_res(g_out).squeeze(-1) + beta * (self.roll_stop_margin - reroll_gain)  # [B]
 
-        # 输出头 B：指针动作打分（USE_DIE 注入当前朝上面向量 + 多目标聚合 + 物品先验残差）与非法动作掩码
+        # Head B: Pointer action head (multi-target pooled + 1-step simulated preview + item/option prior)
         _, A, K = batch["act_tgt_toks"].shape
-        src_idx = batch["act_src_tok"].unsqueeze(-1).expand(-1, -1, d)
+        src_idx = batch["act_src_tok"].clamp(0, max_T - 1).unsqueeze(-1).expand(-1, -1, d)
         src_feat = torch.gather(x, 1, src_idx)
-        src_face_feat = torch.gather(hero_up_eff, 1, src_idx) * batch["act_src_is_hero"].unsqueeze(-1).float()
+
         act_t_idx = batch["act_tgt_toks"]
         act_t_mask = (act_t_idx > 0).unsqueeze(-1)
-        act_t_flat = act_t_idx.clamp(min=0).view(B, A * K).unsqueeze(-1).expand(-1, -1, d)
+        act_t_flat = act_t_idx.clamp(0, max_T - 1).view(B, A * K).unsqueeze(-1).expand(-1, -1, d)
         act_t_emb = torch.gather(x, 1, act_t_flat).view(B, A, K, d) * act_t_mask
         tgt_feat = act_t_emb.sum(dim=2) / act_t_mask.sum(dim=2).clamp(min=1.0)
-        kind_feat = self.act_kind_emb(batch["act_kind"])
+        kind_feat = self.act_kind_emb(batch["act_kind"].clamp(0, 7))
+
         act_logits = self.act_scorer(
-            torch.cat([src_feat, src_face_feat, tgt_feat, kind_feat, batch["act_preview"]], dim=-1)
+            torch.cat([src_feat, tgt_feat, kind_feat, batch["act_preview"]], dim=-1)
         ).squeeze(-1)
         act_logits = act_logits + self.item_prior_alpha * batch["act_prior"]
         act_logits = act_logits.masked_fill(~batch["act_mask"], float("-inf"))
@@ -472,5 +733,5 @@ class SNDEntityTransformer(nn.Module):
             "pwin_logit": self.pwin_head(g_out).squeeze(-1),
             "levels_left": self.levels_left_head(g_out).squeeze(-1),
             "non_perma_death": torch.sigmoid(self.non_perma_death_head(g_out).squeeze(-1)),
-            "side_val_pred": self.side_val_aux_head(side_proj_out).squeeze(-1),
+            "side_val_pred": self.side_val_aux_head(h_sides_proj).squeeze(-1),
         }

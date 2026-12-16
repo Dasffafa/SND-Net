@@ -63,6 +63,10 @@ def run_live(args: argparse.Namespace) -> None:
             "num_keywords": int(hello["num_keywords"]),
             "num_hero_cols": int(hello["num_hero_cols"]),
             "num_ent_sizes": int(hello["num_ent_sizes"]),
+            "num_cond_reqs": int(hello.get("num_cond_reqs", 64)),
+            "num_bonus_types": int(hello.get("num_bonus_types", 32)),
+            "num_allow_types": int(hello.get("num_allow_types", 32)),
+            "kw_specs": hello.get("kw_specs", []),
         }
 
         cfg = ModelConfig.cpu_test(meta) if args.preset == "cpu_test" else ModelConfig.rtx4060(meta)
@@ -91,7 +95,10 @@ def run_live(args: argparse.Namespace) -> None:
                 stop_prob = float(torch.sigmoid(out["stop_logit"][0]).item())
                 lock_probs = torch.sigmoid(out["lock_logits"][0][: len(enc.hero_alive_mask)]).cpu().numpy()
                 stop_act = 1 if stop_prob >= 0.5 else 0
-                lock_mask = [1 if (p >= 0.5 and alive) else 0 for p, alive in zip(lock_probs, enc.hero_alive_mask)]
+                lock_mask = [
+                    (1 if p >= 0.5 else 0) if (alive and can_r) else (1 if alive else 0)
+                    for p, alive, can_r in zip(lock_probs, enc.hero_alive_mask, enc.hero_reroll_mask)
+                ]
                 text = "确认当前骰面" if stop_act else f"重掷骰子 lock={lock_mask}"
                 print(f"[Live] Lv{obs['level']} T{obs['turn']} ROLLING | V={val:+.3f} P_win={pwin*100:.1f}% | {text}")
                 obs = rpc(

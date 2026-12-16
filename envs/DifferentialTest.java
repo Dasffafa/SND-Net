@@ -238,8 +238,8 @@ public class DifferentialTest {
             int steps = 0;
             while (!ctrl.isRunEnded() && steps < 600) {
                 if (ctrl.hasPendingChoices()) {
-                    List<?> opts = ctrl.getPendingChoiceOptions();
-                    ctrl.chooseOption(opts.isEmpty() ? 0 : actRng.nextInt(opts.size()));
+                    List<Integer> codes = ctrl.getLegalDecisionActionCodes();
+                    ctrl.chooseOption(codes.isEmpty() ? 0 : actRng.nextInt(codes.size()));
                     continue;
                 }
                 if (ctrl.isBattleOver()) {

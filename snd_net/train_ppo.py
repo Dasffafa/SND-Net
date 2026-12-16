@@ -8,6 +8,7 @@ import os
 import random
 import time
 from concurrent.futures import ThreadPoolExecutor
+import dataclasses
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -32,7 +33,7 @@ from snd_net.eval_replay import (
     evaluate_fixed_seeds,
 )
 from snd_net.model import ModelConfig, SNDEntityTransformer
-from snd_net.tokenizer import EncodedObs, PHASE_TO_ID, TOK_HERO, collate_obs, encode_obs
+from snd_net.tokenizer import EncodedObs, PHASE_TO_ID, collate_obs, encode_obs
 
 
 # 单步轨迹缓存：保存送入 PPO 更新与辅助监督头所需的全部信息
@@ -172,18 +173,18 @@ def evaluate_policy_step(
         lp_stop = stop_dist.log_prob(roll_stop[is_rolling].float())
         ent_stop = stop_dist.entropy()
 
-        alive = batch["hero_alive_mask"][is_rolling]
+        rerollable = batch["hero_reroll_mask"][is_rolling]
         lock_dist = Bernoulli(logits=out["lock_logits"][is_rolling])
         not_stopping = (roll_stop[is_rolling] == 0).unsqueeze(-1)
-        lock_mask = alive & not_stopping
+        lock_mask = rerollable & not_stopping
         lp_lock = (lock_dist.log_prob(roll_lock[is_rolling].float()) * lock_mask).sum(dim=-1)
         ent_lock = (lock_dist.entropy() * lock_mask).sum(dim=-1)
-        alive_count = lock_mask.sum(dim=-1).clamp(min=1)
+        elig_count = lock_mask.sum(dim=-1).clamp(min=1)
 
         # Keep the joint log-probability only for diagnostics; policy updates use
         # independent stop and per-hero factors in the PPO loss below.
         log_probs[is_rolling] = lp_stop + lp_lock
-        entropies[is_rolling] = ent_stop + ent_lock / alive_count
+        entropies[is_rolling] = ent_stop + ent_lock / elig_count
 
     return log_probs, entropies, out
 
@@ -430,24 +431,27 @@ def run_training(args: argparse.Namespace) -> None:
                     stop_dist = Bernoulli(logits=out["stop_logit"][e_i])
                     stop_act = int(stop_dist.sample().item())
                     lock_dist = Bernoulli(logits=out["lock_logits"][e_i])
-                    lock_sample = lock_dist.sample().cpu().numpy().astype(np.int64)
+                    raw_sample = lock_dist.sample().cpu().numpy().astype(np.int64)
                     alive = enc.hero_alive_mask
-                    lock_sample = lock_sample[: len(alive)] * alive.astype(np.int64)
+                    rerollable = enc.hero_reroll_mask
+                    n_h = len(alive)
+                    # Auto-locked alive heroes stay locked (1); dead heroes stay 0; rerollable heroes use sampled decision
+                    lock_sample = np.where(rerollable, raw_sample[:n_h], alive.astype(np.int64))
 
                     stop_lp = float(stop_dist.log_prob(torch.tensor(float(stop_act), device=device)).item())
-                    lock_lps = lock_dist.log_prob(torch.from_numpy(lock_sample).float().to(device)).cpu().numpy()
+                    padded_lock = torch.zeros_like(out["lock_logits"][e_i])
+                    padded_lock[:n_h] = torch.from_numpy(lock_sample).float().to(device)
+                    lock_lps = lock_dist.log_prob(padded_lock).cpu().numpy()
                     lp = stop_lp
                     if stop_act == 0:
-                        lp += float((lock_lps * alive).sum())
+                        lp += float((lock_lps[:n_h] * rerollable).sum())
                     act_idx = 0
                     roll_probs: tuple[float, list[float]] | None = (
                         float(stop_dist.probs.item()),
-                        lock_dist.probs[: len(alive)].cpu().numpy().tolist(),
+                        lock_dist.probs[:n_h].cpu().numpy().tolist(),
                     )
                 else:
-                    # [临时屏蔽] 战斗基线期暂停战外物品选择(LEVEL_END_ITEM)的网络前向采样，改用 act_prior 贪心托管；
-                    # EQUIP_PHASE（战前配装）与当前战斗强相关，保留正常网络采样与反向传播。
-                    if phase_cur == "LEVEL_END_ITEM":
+                    if getattr(args, "delegate_item_prior", False) and phase_cur == "LEVEL_END_ITEM":
                         valid_idx = np.flatnonzero(enc.act_mask)
                         if len(valid_idx) > 0:
                             best_pos = int(np.argmax(enc.act_prior[valid_idx]))
@@ -459,10 +463,6 @@ def run_training(args: argparse.Namespace) -> None:
                         dist = Categorical(logits=out["act_logits"][e_i])
                         act_idx = int(dist.sample().item())
                         lp = float(dist.log_prob(torch.tensor(act_idx, device=device)).item())
-                    # --- 原物品选择/配装前向逻辑（临时注释保留） ---
-                    # dist = Categorical(logits=out["act_logits"][e_i])
-                    # act_idx = int(dist.sample().item())
-                    # lp = float(dist.log_prob(torch.tensor(act_idx, device=device)).item())
                     stop_act = 0
                     lock_sample = np.zeros(len(enc.hero_alive_mask), dtype=np.int64)
                     roll_probs = None
@@ -594,7 +594,7 @@ def run_training(args: argparse.Namespace) -> None:
                     battle_id=battle_ids[e_i],
                     level=lvl,
                     is_macro=(phase_cur in MACRO_PHASES),
-                    is_item_phase=(phase_cur == "LEVEL_END_ITEM"),
+                    is_item_phase=(getattr(args, "delegate_item_prior", False) and phase_cur == "LEVEL_END_ITEM"),
                     is_snapshot=ep_is_snapshot[e_i],
                 )
                 per_env_records[e_i].append(rec)
@@ -833,8 +833,8 @@ def run_training(args: argparse.Namespace) -> None:
                     )
                     pi_loss_sum -= stop_surr.sum()
                     pi_factor_count += stop_surr.numel()
-                    roll_alive = batch["hero_alive_mask"][roll_mask]
-                    roll_valid = roll_alive & (stop_t[roll_mask] == 0).unsqueeze(-1)
+                    roll_elig = batch["hero_reroll_mask"][roll_mask]
+                    roll_valid = roll_elig & (stop_t[roll_mask] == 0).unsqueeze(-1)
                     lock_dist = Bernoulli(logits=out["lock_logits"][roll_mask])
                     lock_new_lp = lock_dist.log_prob(lock_t[roll_mask].float())
                     lock_ratio = torch.exp(lock_new_lp - old_lock_lp_t[roll_mask])
@@ -868,7 +868,7 @@ def run_training(args: argparse.Namespace) -> None:
                     tgt_npd = torch.tensor([records[i].target_npd for i in mb_idx], dtype=torch.float32, device=device)
                     aux_loss = aux_loss + 0.1 * F.mse_loss(out["non_perma_death"][b_mask], tgt_npd[b_mask])
 
-                hero_aux_mask = batch["tok_type"] == TOK_HERO
+                hero_aux_mask = batch["hero_valid_mask"]
                 if hero_aux_mask.any():
                     aux_loss = aux_loss + 0.05 * F.mse_loss(
                         out["side_val_pred"][hero_aux_mask],
@@ -912,7 +912,15 @@ def run_training(args: argparse.Namespace) -> None:
         replay_path: Path | None = None
         if is_ckpt:
             ckpt_path = Path(args.save_dir) / f"snd_net_u{update}.pt"
-            torch.save({"model": model.state_dict(), "optimizer": optimizer.state_dict(), "update": update}, ckpt_path)
+            torch.save(
+                {
+                    "model": model.state_dict(),
+                    "optimizer": optimizer.state_dict(),
+                    "update": update,
+                    "cfg": dataclasses.asdict(cfg),
+                },
+                ckpt_path,
+            )
         if broke_record and best_ep_trace:
             tag = f"best_lvl{max_level_seen}_u{update}"
             record_path = Path(args.replay_dir) / f"{tag}.md"
@@ -1053,12 +1061,18 @@ def main() -> None:
         help="独立评估模式：greedy / stochastic / random(随机基线) / all(三者同测)",
     )
     p.add_argument(
+        "--delegate-item-prior",
+        action="store_true",
+        help="可选：将 LEVEL_END_ITEM 阶段委托给静态先验贪心托管（默认关闭，全阶段端到端训练）",
+    )
+    p.add_argument(
         "--allow-partial-load",
         action="store_true",
         help="允许 --eval-episodes 在权重键不完全匹配时以 strict=False 加载（默认 strict=True）",
     )
     args = p.parse_args()
-    data_root = Path(os.environ.get("SND_DATA_DIR", r"H:\SND-Net-Data"))
+    default_data_dir = r"H:\SND-Net-Data" if os.name == "nt" else "/home/thecatist/SND-Net-Data"
+    data_root = Path(os.environ.get("SND_DATA_DIR", default_data_dir))
     batch = args.run_name.strip() or "default"
     if not args.save_dir:
         args.save_dir = str(data_root / "checkpoints" / batch)

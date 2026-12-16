@@ -72,14 +72,13 @@ $$Q(h, s) = \alpha_{\text{face}} \cdot \text{base\_val}(h, s) + Q_{\text{net}}(h
 
 ---
 
-## 5. 实施与验收计划（供评估）
+## 5. 已落地实现状态（重构后）
 
-- **涉及改动文件**：
-  1. [HeadlessGymServer.java](file:///c:/Users/pc/SND-Net/envs/HeadlessGymServer.java) & [LiveAdvisorLauncher.java](file:///c:/Users/pc/SND-Net/envs/LiveAdvisorLauncher.java)：在英雄骰面 JSON 补充 `val` 字段（基于 `EntSide.getValueFromEffect`）。
-  2. [tokenizer.py](file:///c:/Users/pc/SND-Net/snd_net/tokenizer.py)：解析并打包 `hero_sides_base_val`（`[B, max_H, 6]`）。
-  3. [model.py](file:///c:/Users/pc/SND-Net/snd_net/model.py)：新增 `face_scorer`、`face_prior_alpha` 与期望对比 `lock_logits`/`stop_logit` 计算。
-- **训练方式**：由于新增输出结构，需使用 `--fresh` 从零训练（保存至 `H:\SND-Net-Data\checkpoints\curr_lvl3_q\`）。
-- **核心验收指标（以单押第 3 关 300 updates 为基准）**：
-  1. **空白面 vs 有用面锁率分化**：空白面平均锁率显著低于 `50%`（目标 `< 20%`），高价值面锁率高于 `70%`；
-  2. **重掷使用率**：存在空白面且 `rerolls > 0` 时不再出现 `P停 > 80%` 的盲停；
-  3. **第 3 关固定 seed 胜率**：对比此前最好水平（`curr_lvl3_v2` 的 `41.67%`）是否实现大幅跃升。
+上述 $Q(h, s)$ 期望对比方案已在当前代码库中完整落地并进一步升级：
+
+1. **无偏固有骰面表征 `h_sides_proj [B, max_H, 6, d]`**：
+   - 移除了旧版拼在 `side_proj` 内部的 `up_flag_emb`（避免将重掷前偶然朝上的标记泄露进重掷后各落面的固有价值 $Q(h, s)$ 中，保证 6 面严格对称）；当前朝上面仅通过 `hero_up_proj` 单独注入英雄主特征。
+2. **1~4 步动态规划重掷期望（$V_1 \dots V_4$）**：
+   - 在 [model.py](file:///home/thecatist/catist_treasures/SND-Net/snd_net/model.py) 中递推计算 $V_1, V_2, V_3, V_4$，兼容祝福/物品带来的额外重掷次数（`rerolls > 2`）。
+3. **精确可重掷掩码 `hero_reroll_mask`**：
+   - [HeadlessGymServer.java](file:///home/thecatist/catist_treasures/SND-Net/envs/HeadlessGymServer.java) 导出 `can_reroll = (!dead && !hs.isAutoLock())`，[tokenizer.py](file:///home/thecatist/catist_treasures/SND-Net/snd_net/tokenizer.py) 生成 `hero_reroll_mask`，在 `reroll_gain` 求和以及 [train_ppo.py](file:///home/thecatist/catist_treasures/SND-Net/snd_net/train_ppo.py) 锁骰采样、对数概率与熵计算中自动排除 `AutoLock`/`黏着` 不可重掷英雄。

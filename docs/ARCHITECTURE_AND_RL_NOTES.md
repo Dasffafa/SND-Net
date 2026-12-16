@@ -43,14 +43,14 @@
 
 ### 3.1 状态（State）与观测（Observation）
 * **State** 是引擎内存里的完整底层状态；**Observation** 是只抽取允许 AI 看到的公开信息，编码为神经网络输入张量。
-* **数值压缩**：对血量、护甲、魔力、点数等可能暴涨的数值做 `symlog(x) = sign(x) * log1p(|x|)`，防止无限流或高数值把梯度炸飞。
+* **数值压缩**：在当前实现中统一采用线性截断归一化 `norm_lin(x, scale, lo, hi)`（例如 `hp / 10`、`mon_hp / 20`），既保留小整数加减点数的精确等距性，又通过上下界截断防止无限流极端数值炸毁梯度。
 
 ### 3.2 Entity Transformer 主干结构
-参考 `/home/thecatist/spirenet/py/spire/model.py`（默认仅 4 层、`d_model=192`、`n_heads=6`、`d_ff=768`）：
-1. **无位置编码**：场上英雄与敌人的排列顺序不影响局面，去掉传统位置编码保持排列等变性。
-2. **Block 结构**：每层由 `Self-Attention`（全局实体互相交换情报）+ `FFN`（每个实体各自消化推理）+ 残差连接组成，配合 `attn_mask` 屏蔽补齐空行。
-3. **FiLM / AdaLN 条件调制**：将全局语境（难度、当前阶段 `Kind`、角色等）映射为 LayerNorm 的缩放与偏置，动态调节每层注意力行为。
-4. **DeepSets 子实体池化**：角色特性（Traits/Passives）、Buff、6 个骰子面不直接占主序列长度，而是先池化汇总到所属的父实体 Token 上。
+参考 `/home/thecatist/spirenet/py/spire/model.py`（`rtx4060` 预设 4 层、`d_model=192`、`n_heads=6`、`d_ff=768`）：
+1. **无序列下标位置编码 + 显式棋盘槽位 `slot_emb`**：主序列本身不叠加 Transformer 序列下标位置编码（避免受动态增减实体顺序干扰），但为每个英雄和怪物注入真实的纵向站位嵌入 `slot_emb (1..16)` 与相对位置 `rel_pos`，使自注意力能够准确识别 `Top` / `Bot` / `顺劈（Cleave）` / 相邻与前后排几何。
+2. **分表紧凑编码 + Block 结构**：`Heroes`、`Monsters`、`Abilities`、`Options` 先在各自紧凑分表上编码（战斗内跳过空 `Options` 表），再散射回主序列 `[B, max_T, d]`，经 `Self-Attention` + `FFN` + 残差连接交互，配合 `tok_mask` 屏蔽补齐位与无关阵亡怪物。
+3. **FiLM 条件调制**：将全局语境 Token `g` 映射为 LayerNorm 的缩放与偏置，动态调节每层注意力行为。
+4. **引擎原语分解与子实体池化**：角色特质、Buff、全局词缀不再使用 Hash ID，而是递归拆解为 13 元组游戏引擎 AST 原语（复用 `EffEncoder` 与 `kw_table()`）后做 Mean+Max 池化；英雄与怪物的 6 个骰面均作为子实体池化到父实体 Token 上。
 
 ### 3.3 骰子面、物品与角色特性的数学建模
 * **核心原则**：**让游戏引擎替 AI 做规则结算**。引擎导出经过所有物品、祝福、诅咒修改后的**最终生效骰子面**：

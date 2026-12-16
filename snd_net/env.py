@@ -63,18 +63,19 @@ class SNDGymEnv:
     def _start_proc(self) -> dict[str, Any]:
         # 启动 Java 无头服务端进程并完成枚举维度握手
         classpath = f"{self.build_dir}{os.pathsep}{self.snd_game_dir}"
+        jvm_cmd = [
+            self.java_bin,
+            "-Xms128m",
+            f"-Xmx{JAVA_MAX_HEAP}",
+            "-XX:+ExitOnOutOfMemoryError",
+            "-XX:MaxMetaspaceSize=192m",
+            "-XX:ReservedCodeCacheSize=96m",
+        ]
+        if not os.access(Path.home(), os.W_OK):
+            jvm_cmd.append("-Duser.home=/tmp")
+        jvm_cmd.extend(["-cp", classpath, "HeadlessGymServer"])
         self.proc = subprocess.Popen(
-            [
-                self.java_bin,
-                "-Xms128m",
-                f"-Xmx{JAVA_MAX_HEAP}",
-                "-XX:+ExitOnOutOfMemoryError",
-                "-XX:MaxMetaspaceSize=192m",
-                "-XX:ReservedCodeCacheSize=96m",
-                "-cp",
-                classpath,
-                "HeadlessGymServer",
-            ],
+            jvm_cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=None if os.environ.get("SND_GYM_STDERR") == "1" else subprocess.DEVNULL,

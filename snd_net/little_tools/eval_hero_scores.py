@@ -65,8 +65,8 @@ public class HeroEvalDump {
         .append(",\"max_hp\":").append(fresh.getMaxHp())
         .append(",\"choosable_type\":1,\"type\":1,\"is_potion\":0")
         .append(",\"mod_tier\":").append(ht.getModTier())
-        .append(",\"prior\":0.0,\"hero_idx\":-1,\"slot_idx\":0")
-        .append(",\"sub_counts\":[0,0,0,0,0,0,0,0,0],\"kw\":[],\"mods\":[],\"ability\":null")
+        .append(",\"prior\":0.0,\"hero_idx\":-1,\"hero2_idx\":-1,\"slot_idx\":0")
+        .append(",\"sub_counts\":[0,0,0,0,0,0,1,0,0,0,0],\"kw\":[],\"ab\":null")
         .append(",\"sides\":[");
       List<EntSideState> sides = fresh.getAllSideStates();
       for (int i = 0; i < Math.min(6, sides.size()); i++) {
@@ -109,8 +109,14 @@ def dump_heroes_json(col: str, tiers: str, heroes: str, snd_dir: Path) -> list[d
 def load_model_for_ckpt(ckpt_path: Path, preset: str) -> torch.nn.Module:
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
     sd = ckpt["model"]
-    if "eff_enc.kw_meta_table" in sd:
-        cfg = ModelConfig.cpu_test() if preset == "cpu_test" else ModelConfig.rtx4060()
+    if "trig_enc.prim_proj.weight" in sd or "eff_enc.kw_res_emb.weight" in sd:
+        if isinstance(ckpt.get("cfg"), dict):
+            raw_cfg = dict(ckpt["cfg"])
+            if "kw_specs" in raw_cfg and isinstance(raw_cfg["kw_specs"], list):
+                raw_cfg["kw_specs"] = tuple(tuple(int(x) for x in r) for r in raw_cfg["kw_specs"])
+            cfg = ModelConfig(**raw_cfg)
+        else:
+            cfg = ModelConfig.cpu_test() if preset == "cpu_test" else ModelConfig.rtx4060()
         model = SNDEntityTransformer(cfg)
         model.load_state_dict(sd, strict=True)
     else:

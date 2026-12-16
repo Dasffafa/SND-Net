@@ -43,20 +43,42 @@ import com.tann.dice.gameplay.fightLog.command.Command;
 import com.tann.dice.gameplay.fightLog.command.EndTurnCommand;
 import com.tann.dice.gameplay.fightLog.command.TargetableCommand;
 import com.tann.dice.gameplay.modifier.Modifier;
+import com.tann.dice.gameplay.trigger.global.Global;
+import com.tann.dice.gameplay.trigger.global.eff.GlobalEffContainer;
+import com.tann.dice.gameplay.trigger.global.linked.GlobalLinked;
+import com.tann.dice.gameplay.trigger.global.linked.GlobalMulti;
 import com.tann.dice.gameplay.trigger.personal.Personal;
 import com.tann.dice.gameplay.trigger.personal.affectSideModular.AffectSides;
 import com.tann.dice.gameplay.trigger.personal.affectSideModular.condition.AffectSideCondition;
 import com.tann.dice.gameplay.trigger.personal.affectSideModular.condition.SpecificSidesCondition;
 import com.tann.dice.gameplay.trigger.personal.affectSideModular.condition.SpecificSidesType;
+import com.tann.dice.gameplay.trigger.personal.affectSideModular.effect.AddKeyword;
+import com.tann.dice.gameplay.trigger.personal.affectSideModular.effect.AffectSideEffect;
+import com.tann.dice.gameplay.trigger.personal.affectSideModular.effect.ChangeType;
+import com.tann.dice.gameplay.trigger.personal.affectSideModular.effect.FlatBonus;
+import com.tann.dice.gameplay.trigger.personal.affectSideModular.effect.ReplaceWith;
+import com.tann.dice.gameplay.trigger.personal.eff.PersonalEffContainer;
+import com.tann.dice.gameplay.trigger.personal.linked.LinkedPersonal;
 import com.tann.dice.gameplay.mode.Mode;
+import com.tann.dice.gameplay.phase.Phase;
+import com.tann.dice.gameplay.phase.levelEndPhase.rewardPhase.decisionPhase.challenge.ChallengePhase;
+import com.tann.dice.gameplay.phase.levelEndPhase.rewardPhase.decisionPhase.challenge.ChallengeReward;
+import com.tann.dice.gameplay.phase.levelEndPhase.rewardPhase.decisionPhase.challenge.ChallengeType;
+import com.tann.dice.gameplay.phase.levelEndPhase.rewardPhase.decisionPhase.choice.ChoicePhase;
 import com.tann.dice.gameplay.phase.levelEndPhase.rewardPhase.decisionPhase.choice.choosable.Choosable;
 import com.tann.dice.gameplay.phase.levelEndPhase.rewardPhase.decisionPhase.choice.choosable.ChoosableType;
 import com.tann.dice.gameplay.phase.levelEndPhase.rewardPhase.decisionPhase.choice.choosable.special.AndChoosable;
 import com.tann.dice.gameplay.phase.levelEndPhase.rewardPhase.decisionPhase.choice.choosable.special.LevelupHeroChoosable;
 import com.tann.dice.gameplay.phase.levelEndPhase.rewardPhase.decisionPhase.choice.choosable.special.OrChoosable;
+import com.tann.dice.gameplay.phase.levelEndPhase.rewardPhase.decisionPhase.choice.choosable.special.ReplaceChoosable;
+import com.tann.dice.gameplay.phase.levelEndPhase.rewardPhase.decisionPhase.misc.HeroChangePhase;
+import com.tann.dice.gameplay.phase.levelEndPhase.rewardPhase.decisionPhase.misc.ItemCombinePhase;
+import com.tann.dice.gameplay.phase.levelEndPhase.rewardPhase.decisionPhase.misc.PositionSwapPhase;
+import com.tann.dice.gameplay.phase.levelEndPhase.rewardPhase.decisionPhase.trade.TradePhase;
+import com.badlogic.gdx.graphics.g2d.TextureAtlas;
+import com.badlogic.gdx.graphics.g2d.TextureRegion;
 import java.lang.reflect.Field;
 import com.tann.dice.gameplay.save.SaveState;
-import com.tann.dice.gameplay.trigger.personal.Personal;
 import com.tann.dice.util.tp.TP;
 
 import java.io.BufferedReader;
@@ -275,7 +297,7 @@ public class HeadlessGymServer {
         NO_VAL_FIELD = nf;
     }
 
-    private String buildHelloJson() {
+    public static String buildHelloJsonStatic(boolean includeEventTag) {
         EffType[] ets = EffType.values();
         StringBuilder eb = new StringBuilder();
         eb.append('[');
@@ -298,10 +320,16 @@ public class HeadlessGymServer {
             meta2Field.setAccessible(true);
         } catch (Throwable ignored) {}
         StringBuilder kwb = new StringBuilder();
+        StringBuilder kwNames = new StringBuilder();
         kwb.append('[');
+        kwNames.append('[');
         for (int i = 0; i < kws.length; i++) {
-            if (i > 0) kwb.append(',');
+            if (i > 0) {
+                kwb.append(',');
+                kwNames.append(',');
+            }
             Keyword k = kws[i];
+            kwNames.append(jsonStr(k.getName()));
             ConditionalBonus cb = k.getConditionalBonus();
             int condId = 0;
             int bonusTypeId = 0;
@@ -340,8 +368,9 @@ public class HeadlessGymServer {
                     .append(',').append(groupId).append(']');
         }
         kwb.append(']');
+        kwNames.append(']');
 
-        return "{\"ok\":true"
+        return "{" + (includeEventTag ? "\"event\":\"hello\"," : "") + "\"ok\":true"
                 + ",\"num_eff_types\":" + (ets.length + BLANK_SUBTYPE_NAMES.length)
                 + ",\"num_keywords\":" + kws.length
                 + ",\"num_hero_cols\":" + HeroCol.values().length
@@ -351,7 +380,12 @@ public class HeadlessGymServer {
                 + ",\"num_allow_types\":" + KeywordAllowType.values().length
                 + ",\"kw_specs\":" + kwb
                 + ",\"eff_names\":" + eb
+                + ",\"kw_names\":" + kwNames
                 + "}";
+    }
+
+    private String buildHelloJson() {
+        return buildHelloJsonStatic(false);
     }
 
     private void reset(long seed, int difficultyIdx) {
@@ -501,9 +535,11 @@ public class HeadlessGymServer {
             int safeIdx = Math.max(0, Math.min(actIdx, pendingPartyLayouts.size() - 1));
             PartyLayoutType chosen = pendingPartyLayouts.get(safeIdx);
             pendingPartyLayouts.clear();
-            ctrl.startClassicRun(pendingDifficulty, chosen);
+            ctrl.startClassicRunWithPhases(pendingDifficulty, chosen);
             currentBattleLevel = -1;
-            initBattleTracking();
+            if (!ctrl.hasPendingChoices()) {
+                initBattleTracking();
+            }
             return "{\"obs\":" + buildObsJson() + ",\"reward\":" + reward + ",\"done\":false,\"info\":{}}";
         }
 
@@ -550,14 +586,12 @@ public class HeadlessGymServer {
             return "{\"obs\":" + buildObsJson() + ",\"reward\":0.0,\"done\":false,\"info\":{\"equip_done\":" + (!inEquipPhase) + "}}";
         }
 
-        if ("LEVEL_END_HERO".equals(phase) || "LEVEL_END_ITEM".equals(phase)) {
+        if ("LEVEL_END_HERO".equals(phase) || "LEVEL_END_ITEM".equals(phase) || "LEVEL_END_EVENT".equals(phase)) {
             int actIdx = extractInt(jsonLine, "act_idx", 0);
-            ctrl.chooseOptionRaw(actIdx);
+            ctrl.stepDecisionRaw(actIdx);
             if (!ctrl.hasPendingChoices() && !ctrl.isRunEnded()) {
-                // 所有战后事件领取完毕后，生成候选配装方案（方案0为静态优化，其余尝试包里被忽略的词条物品）
                 pendingLoadouts.clear();
                 beginEquipPhaseIfNeeded();
-
             }
             return "{\"obs\":" + buildObsJson() + ",\"reward\":" + reward + ",\"done\":" + ctrl.isRunEnded() + ",\"info\":{\"num_loadouts\":" + pendingLoadouts.size() + "}}";
         }
@@ -777,9 +811,11 @@ public class HeadlessGymServer {
             return;
         }
         DungeonContext ctx = ctrl.getContext();
+        List<Item> forced = ctx.getParty().getForcedItems();
         List<Hero> heroes = ctx.getParty().getHeroes();
         for (Hero h : heroes) {
             for (Item it : new ArrayList<>(h.getItems())) {
+                if ((forced != null && forced.contains(it)) || it.isForceEquip()) continue;
                 h.removeItem(it);
                 if (!h.getItems().contains(it)) {
                     ctx.getParty().addItem(it);
@@ -1067,11 +1103,21 @@ public class HeadlessGymServer {
             return "PARTY_SELECT";
         }
         if (ctrl.hasPendingChoices()) {
-            List<Choosable> opts = ctrl.getPendingChoiceOptions();
-            if (!opts.isEmpty() && opts.get(0) instanceof Item) {
-                return "LEVEL_END_ITEM";
+            HeadlessBattleController.PendingDecision pd = ctrl.getCurrentDecision();
+            if (pd != null && pd.kind == HeadlessBattleController.PendingDecision.Kind.CHOICE
+                    && "Number".equals(pd.choiceStyle) && pd.targetValue <= 1) {
+                List<Choosable> opts = ctrl.getPendingChoiceOptions();
+                if (!opts.isEmpty()) {
+                    Choosable first = opts.get(0);
+                    if (first instanceof Item) {
+                        return "LEVEL_END_ITEM";
+                    }
+                    if (first instanceof HeroType || first instanceof LevelupHeroChoosable) {
+                        return "LEVEL_END_HERO";
+                    }
+                }
             }
-            return "LEVEL_END_HERO";
+            return "LEVEL_END_EVENT";
         }
         if (inEquipPhase) {
             return "EQUIP_PHASE";
@@ -1080,6 +1126,30 @@ public class HeadlessGymServer {
             return "ROLLING";
         }
         return "TARGETING";
+    }
+
+    private static boolean isNonBattleMacroPhase(String phase) {
+        return "EQUIP_PHASE".equals(phase)
+                || "LEVEL_END_HERO".equals(phase)
+                || "LEVEL_END_ITEM".equals(phase)
+                || "LEVEL_END_EVENT".equals(phase)
+                || "PARTY_SELECT".equals(phase);
+    }
+
+    public static int computeBaselineMaxMana(DungeonContext ctx) {
+        int mm = 3;
+        if (ctx != null) {
+            try {
+                for (Global g : ctx.getModifierGlobalsIncludingLinked()) {
+                    mm = g.affectMaxMana(mm);
+                }
+                for (Global g : ctx.getModifierGlobalsIncludingLinked()) {
+                    mm = g.affectFinalMana(mm);
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return Math.max(0, mm);
     }
 
     // 方案2（Value Reranking）：为每个候选配装生成开局观测，供 Python 价值头批量打分
@@ -1108,53 +1178,101 @@ public class HeadlessGymServer {
         DungeonContext ctx = ctrl.getContext();
         Snapshot present = ctrl.getPresent();
         Snapshot future = ctrl.getFuture();
+        boolean nonBattle = isNonBattleMacroPhase(phase) || present == null;
 
-        StringBuilder sb = new StringBuilder(4096);
+        StringBuilder sb = new StringBuilder(6144);
         sb.append("{\"phase\":\"").append(phase).append('"');
         sb.append(",\"level\":").append(ctx != null ? ctx.getCurrentLevelNumber() : 0);
         sb.append(",\"total_levels\":").append(ctx != null ? ctx.getTotalLength() : 20);
         sb.append(",\"is_boss\":").append(ctx != null && ctx.isBossFight() ? 1 : 0);
-        sb.append(",\"turn\":").append(present != null ? present.getTurn() : 0);
-        sb.append(",\"rerolls\":").append(ctx != null ? ctrl.getRerollsRemaining() : 0);
+        sb.append(",\"turn\":").append(!nonBattle && present != null ? present.getTurn() : 0);
+        sb.append(",\"rerolls\":").append(!nonBattle && ctx != null ? ctrl.getRerollsRemaining() : 0);
         sb.append(",\"cantrips\":[");
-        List<String> cantrips = ctrl.getLastCantripEvents();
-        for (int i = 0; i < cantrips.size(); i++) {
-            if (i > 0) sb.append(',');
-            sb.append(jsonStr(cantrips.get(i)));
-        }
-        sb.append(']');
-        sb.append(",\"mana\":").append(present != null ? present.getTotalMana() : 0);
-        sb.append(",\"max_mana\":").append(present != null ? present.getMaxMana() : 0);
-
-        // Modifiers (empty in Stage 1 Normal mode)
-        sb.append(",\"modifiers\":[");
-        if (ctx != null) {
-            List<Modifier> mods = ctrl.getActiveModifiers();
-            for (int i = 0; i < mods.size(); i++) {
+        if (!nonBattle) {
+            List<String> cantrips = ctrl.getLastCantripEvents();
+            for (int i = 0; i < cantrips.size(); i++) {
                 if (i > 0) sb.append(',');
-                sb.append(Math.floorMod(mods.get(i).getName().hashCode(), 512));
+                sb.append(jsonStr(cantrips.get(i)));
             }
         }
         sb.append(']');
+        int curMana = (!nonBattle && present != null) ? present.getTotalMana() : 0;
+        int maxMana = (!nonBattle && present != null) ? present.getMaxMana() : computeBaselineMaxMana(ctx);
+        sb.append(",\"mana\":").append(curMana);
+        sb.append(",\"max_mana\":").append(maxMana);
+
+        // Turn history context for Pair / Run / Echo / Copy / Era / Cooldown reasoning
+        int diceUsedTurn = (!nonBattle && present != null) ? present.getNumDiceUsedThisTurn() : 0;
+        int spellsUsedTurn = (!nonBattle && present != null) ? present.getTotalAbilitiesUsedThisTurn() : 0;
+        int lastPip = -1;
+        if (!nonBattle && present != null) {
+            try {
+                EntSideState lastSide = present.getMostRecentlyUsedDieCommandEffect();
+                if (lastSide != null && lastSide.getCalculatedEffect() != null) {
+                    Eff le = lastSide.getCalculatedEffect();
+                    if (le.getType() != EffType.空白 && le.getValue() != -999) {
+                        lastPip = le.getValue();
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        sb.append(",\"dice_used\":").append(diceUsedTurn);
+        sb.append(",\"spells_used\":").append(spellsUsedTurn);
+        sb.append(",\"last_pip\":").append(lastPip);
+
+        // Macro / Event choice protocol state
+        int choiceStyleId = 0;
+        int picksLeft = 0;
+        int budgetLeft = 0;
+        int eventKindId = 0;
+        HeadlessBattleController.PendingDecision pd = ctrl.hasPendingChoices() ? ctrl.getCurrentDecision() : null;
+        if (pd != null) {
+            eventKindId = pd.kind.ordinal() + 1;
+            if ("Number".equals(pd.choiceStyle)) {
+                choiceStyleId = 1;
+                picksLeft = Math.max(0, pd.targetValue - pd.chosenIndices.size());
+            } else if ("UpToNumber".equals(pd.choiceStyle)) {
+                choiceStyleId = 2;
+                picksLeft = Math.max(0, pd.targetValue - pd.chosenIndices.size());
+            } else if ("PointBuy".equals(pd.choiceStyle)) {
+                choiceStyleId = 3;
+                budgetLeft = pd.targetValue - pd.currentChosenTierSum();
+            } else if ("Optional".equals(pd.choiceStyle)) {
+                choiceStyleId = 4;
+                picksLeft = 1;
+            }
+        }
+        sb.append(",\"choice_style\":").append(choiceStyleId);
+        sb.append(",\"picks_left\":").append(picksLeft);
+        sb.append(",\"budget_left\":").append(budgetLeft);
+        sb.append(",\"event_kind\":").append(eventKindId);
+
+        // Modifiers decomposed into AST primitives
+        sb.append(",\"modifiers\":");
+        appendModifiersJson(sb, ctx != null ? ctrl.getActiveModifiers() : null);
 
         // Global end-turn death summary
-        appendGlobalEndTurnSummary(sb, present, future);
+        appendGlobalEndTurnSummary(sb, nonBattle ? null : present, nonBattle ? null : future);
 
-        // Heroes
+        // Heroes (always export clean party state in non-battle phases so upgrades/loot/equip never see empty or corpse states)
         List<Ent> heroEnts = new ArrayList<>();
         sb.append(",\"heroes\":[");
-        if ("EQUIP_PHASE".equals(phase) && ctx != null && ctx.getParty() != null) {
-            List<Hero> pHeroes = ctx.getParty().getHeroes();
-            for (int i = 0; i < pHeroes.size(); i++) {
-                if (i > 0) sb.append(',');
-                Hero h = pHeroes.get(i);
-                heroEnts.add(h);
-                EntState hs = new EntState(h, null, ctx.getModifierGlobalsIncludingLinked());
-                int openSlots = Math.max(0, h.getNumberItemSlots() - h.getItems().size());
-                appendHeroJson(sb, h, hs, hs, false, i == equipHeroIdx, openSlots);
+        if (nonBattle) {
+            if (ctx != null && ctx.getParty() != null) {
+                List<Hero> pHeroes = ctx.getParty().getHeroes();
+                List<Global> modGlobals = ctx.getModifierGlobalsIncludingLinked();
+                for (int i = 0; i < pHeroes.size(); i++) {
+                    if (i > 0) sb.append(',');
+                    Hero h = pHeroes.get(i);
+                    heroEnts.add(h);
+                    EntState hs = new EntState(h, null, modGlobals);
+                    int openSlots = Math.max(0, h.getNumberItemSlots() - h.getItems().size());
+                    boolean isEqTgt = "EQUIP_PHASE".equals(phase) && (i == equipHeroIdx);
+                    appendHeroJson(sb, h, hs, hs, false, isEqTgt, openSlots, i, pHeroes.size(), true);
+                }
             }
-        } else
-        if (present != null) {
+        } else if (present != null) {
             List<EntState> hStates = present.getStates(true, null);
             for (int i = 0; i < hStates.size(); i++) {
                 if (i > 0) sb.append(',');
@@ -1162,39 +1280,44 @@ public class HeadlessGymServer {
                 Hero h = (Hero) hs.getEnt();
                 heroEnts.add(h);
                 EntState fhs = future != null ? future.getState(h) : null;
-                appendHeroJson(sb, h, hs, fhs, ctrl.isHeroUsedThisTurn(h), false, 0);
+                int openSlots = Math.max(0, h.getNumberItemSlots() - h.getItems().size());
+                appendHeroJson(sb, h, hs, fhs, ctrl.isHeroUsedThisTurn(h), false, openSlots, i, hStates.size(), false);
             }
         }
         sb.append(']');
 
-        // Monsters
+        // Monsters (export upcoming encounter preview with full 6-side distribution in non-battle phases!)
         List<Ent> monsterEnts = new ArrayList<>();
         sb.append(",\"monsters\":[");
-        if ("EQUIP_PHASE".equals(phase) && ctx != null && ctx.getCurrentLevel() != null) {
-            List<MonsterType> nextMons = ctx.getCurrentLevel().getMonsterList();
-            for (int i = 0; i < nextMons.size(); i++) {
-                if (i > 0) sb.append(',');
-                Monster m = nextMons.get(i).makeEnt();
-                EntState ms = new EntState(m, null, ctx.getModifierGlobalsIncludingLinked());
-                monsterEnts.add(m);
-                appendPreviewMonsterJson(sb, ms);
+        if (nonBattle) {
+            if (!"PARTY_SELECT".equals(phase) && ctx != null && ctx.getCurrentLevel() != null) {
+                List<MonsterType> nextMons = ctx.getCurrentLevel().getMonsterList();
+                List<Global> modGlobals = ctx.getModifierGlobalsIncludingLinked();
+                for (int i = 0; i < nextMons.size(); i++) {
+                    if (i > 0) sb.append(',');
+                    Monster m = nextMons.get(i).makeEnt();
+                    EntState ms = new EntState(m, null, modGlobals);
+                    monsterEnts.add(m);
+                    appendPreviewMonsterJson(sb, ms, false, i, nextMons.size());
+                }
             }
-        } else
-        if (present != null) {
+        } else if (present != null) {
             List<EntState> mStates = present.getStates(false, null);
+            List<Monster> reinf = present.getReinforcements();
+            int totalM = mStates.size() + (reinf != null ? reinf.size() : 0);
             for (int i = 0; i < mStates.size(); i++) {
                 if (i > 0) sb.append(',');
                 EntState ms = mStates.get(i);
                 monsterEnts.add(ms.getEnt());
-                appendMonsterJson(sb, ms, present, future, heroEnts);
+                appendMonsterJson(sb, ms, present, future, heroEnts, i, totalM);
             }
-            List<Monster> reinf = present.getReinforcements();
             if (reinf != null) {
+                List<Global> modGlobals = ctx != null ? ctx.getModifierGlobalsIncludingLinked() : new ArrayList<>();
                 for (int i = 0; i < reinf.size(); i++) {
                     if (!mStates.isEmpty() || i > 0) sb.append(',');
                     Monster rm = reinf.get(i);
-                    EntState rms = new EntState(rm, null, ctx != null ? ctx.getModifierGlobalsIncludingLinked() : new ArrayList<>());
-                    appendPreviewMonsterJson(sb, rms, true);
+                    EntState rms = new EntState(rm, null, modGlobals);
+                    appendPreviewMonsterJson(sb, rms, true, mStates.size() + i, totalM);
                 }
             }
         }
@@ -1203,7 +1326,7 @@ public class HeadlessGymServer {
         // Abilities (Spells + Tactics: exported in BOTH ROLLING and TARGETING so rolling knows Tactic targets)
         List<Ability> abilityList = new ArrayList<>();
         sb.append(",\"abilities\":[");
-        if (present != null && ("ROLLING".equals(phase) || "TARGETING".equals(phase))) {
+        if (!nonBattle && present != null && ("ROLLING".equals(phase) || "TARGETING".equals(phase))) {
             List<TP<Ability, Boolean>> abilities = SpellUtils.getAvailableSpells(present);
             int aIdx = 0;
             for (TP<Ability, Boolean> tp : abilities) {
@@ -1211,7 +1334,6 @@ public class HeadlessGymServer {
                 if (!present.isAbilityAvailable(ab)) continue;
                 boolean isTactic = ab instanceof Tactic;
                 boolean canCast = ab.isUsable(present);
-                int tacticCost = isTactic ? ((Tactic) ab).getNumCost() : 0;
                 if (ab instanceof Spell) {
                     Spell sp = (Spell) ab;
                     canCast = canCast && sp.canCast(present) && present.getTotalMana() >= present.getAbilityCost(sp);
@@ -1220,9 +1342,11 @@ public class HeadlessGymServer {
                 aIdx++;
                 abilityList.add(ab);
                 Eff eff = ab.getDerivedEffects(present);
+                int timesUsedTurn = present.getNumTimesAbilityUsedThisTurn(ab);
                 sb.append("{\"cost\":").append(isTactic ? 0 : present.getAbilityCost(ab));
                 sb.append(",\"can_cast\":").append(canCast ? 1 : 0);
                 sb.append(",\"is_tactic\":").append(isTactic ? 1 : 0);
+                sb.append(",\"used_turn\":").append(timesUsedTurn);
                 sb.append(",\"cost_heroes\":[");
                 if (isTactic) {
                     Tactic tac = (Tactic) ab;
@@ -1260,75 +1384,70 @@ public class HeadlessGymServer {
         }
         sb.append(']');
 
-        // Options (party select, post-battle rewards, upgrades, modifiers & rare events)
+        // Options & Legal actions
+        List<Integer> decisionCodes = ("LEVEL_END_HERO".equals(phase) || "LEVEL_END_ITEM".equals(phase) || "LEVEL_END_EVENT".equals(phase))
+                ? ctrl.getLegalDecisionActionCodes()
+                : new ArrayList<>();
+
         sb.append(",\"options\":[");
         if ("EQUIP_PHASE".equals(phase)) {
             rebuildEquipActions();
+            Hero curHero = (ctx != null && ctx.getParty() != null && equipHeroIdx >= 0 && equipHeroIdx < ctx.getParty().getHeroes().size())
+                    ? ctx.getParty().getHeroes().get(equipHeroIdx)
+                    : null;
             for (int i = 0; i < equipBagSnapshot.size(); i++) {
                 if (i > 0) sb.append(',');
                 Item it = equipBagSnapshot.get(i);
+                float eqDelta = (curHero != null && it.canEquip(curHero)) ? ctrl.evaluateItemEquipDelta(curHero, it) : 0f;
+                if (!Float.isFinite(eqDelta)) eqDelta = 0f;
+                float expPrior = expertItemPriors.getOrDefault(stripTags(it.getName()), 0f);
+                float prior = 0.35f * eqDelta + expertPriorWeight * expPrior;
+                int[] hpDelta = new int[]{0};
+                Eff[] changedSides = curHero != null ? ctrl.evaluateEquipChangedSides(curHero, it, hpDelta) : new Eff[6];
                 sb.append("{\"type\":5")
                         .append(",\"tier\":").append(it.getTier())
                         .append(",\"col\":-1")
                         .append(",\"hero_idx\":").append(equipHeroIdx)
+                        .append(",\"hero2_idx\":-1")
                         .append(",\"slot_idx\":").append(it.isForceEquip() ? 1 : 0)
-                        .append(",\"prior\":0.0");
-                appendOptionDetailJson(sb, it);
+                        .append(",\"prior\":").append(String.format(java.util.Locale.US, "%.4f", prior));
+                appendEquipPreviewOptionDetailJson(sb, it, changedSides, hpDelta[0], ctx);
                 sb.append('}');
             }
-        } else
-        if ("PARTY_SELECT".equals(phase)) {
+        } else if ("PARTY_SELECT".equals(phase)) {
             for (int i = 0; i < pendingPartyLayouts.size(); i++) {
                 if (i > 0) sb.append(',');
                 PartyLayoutType pl = pendingPartyLayouts.get(i);
                 HeroCol[] cols = pl.getColsInstance();
                 int primaryCol = (cols != null && cols.length > 0 && cols[0] != null) ? cols[0].ordinal() : -1;
+                float[] colCounts = new float[11];
+                if (cols != null) {
+                    for (HeroCol hc : cols) {
+                        if (hc == null) {
+                            colCounts[7] = 1f; // has random color slot
+                        } else if (hc.ordinal() < 6) {
+                            colCounts[hc.ordinal()] += 1f;
+                        }
+                    }
+                }
                 sb.append("{\"type\":4")
                         .append(",\"tier\":").append(pl.ordinal())
                         .append(",\"col\":").append(primaryCol)
                         .append(",\"hero_idx\":-1")
+                        .append(",\"hero2_idx\":-1")
                         .append(",\"slot_idx\":1")
                         .append(",\"prior\":0.0")
-                        .append('}');
-            }
-        } else if ("LEVEL_END_HERO".equals(phase) || "LEVEL_END_ITEM".equals(phase)) {
-            List<Choosable> opts = ctrl.getPendingChoiceOptions();
-            for (int i = 0; i < opts.size(); i++) {
-                if (i > 0) sb.append(',');
-                Choosable c = opts.get(i);
-                int optType = (c instanceof HeroType) ? 0 : (c instanceof Item) ? 1 : (c instanceof Modifier) ? 2 : 3;
-                int tier = c.getTier();
-                int col = -1;
-                float bestDelta = 0f;
-                String cleanName = stripTags(c.getName());
-                if (c instanceof HeroType) {
-                    HeroType ht = (HeroType) c;
-                    col = ht.heroCol.ordinal();
-                    bestDelta = expertPriorWeight * expertHeroPriors.getOrDefault(cleanName, 0f);
-                } else if (c instanceof Item) {
-                    Item it = (Item) c;
-                    for (Hero h : ctrl.getContext().getParty().getHeroes()) {
-                        float d = ctrl.evaluateItemEquipDelta(h, it);
-                        if (d > bestDelta) bestDelta = d;
-                    }
-                    float expPrior = expertItemPriors.getOrDefault(cleanName, 0f);
-                    bestDelta = 0.35f * bestDelta + expertPriorWeight * expPrior;
-                } else if (c instanceof Modifier) {
-                    bestDelta = expertPriorWeight * expertModPriors.getOrDefault(cleanName, 0f);
-                } else {
-                    // General Choosable (0-tier tweak, right-side keyword, -1/4 tier random item, etc.)
-                    bestDelta = expertPriorWeight * (c.isPositive() ? 0.15f * Math.max(0, tier) : -0.3f);
+                        .append(",\"choosable_type\":-1,\"is_potion\":0,\"mod_tier\":0.0,\"max_hp\":0")
+                        .append(",\"mod_side_mask\":[0,0,0,0,0,0],\"sides\":[],\"traits\":[],\"kw\":[]")
+                        .append(",\"sub_counts\":[");
+                for (int sc = 0; sc < colCounts.length; sc++) {
+                    if (sc > 0) sb.append(',');
+                    sb.append(colCounts[sc]);
                 }
-                sb.append("{\"type\":").append(optType)
-                        .append(",\"tier\":").append(tier)
-                        .append(",\"col\":").append(col)
-                        .append(",\"hero_idx\":-1")
-                        .append(",\"slot_idx\":").append(c.isPositive() ? 1 : 0)
-                        .append(",\"prior\":").append(bestDelta);
-                appendOptionDetailJson(sb, c);
-                sb
-                        .append('}');
+                sb.append("],\"ab\":null}");
             }
+        } else if ("LEVEL_END_HERO".equals(phase) || "LEVEL_END_ITEM".equals(phase) || "LEVEL_END_EVENT".equals(phase)) {
+            appendDecisionOptionsJson(sb, pd, decisionCodes, ctx);
         }
         sb.append(']');
 
@@ -1350,8 +1469,7 @@ public class HeadlessGymServer {
                             .append(ea[2]).append('}');
                 }
             }
-        } else
-        if ("TARGETING".equals(phase)) {
+        } else if ("TARGETING".equals(phase)) {
             cachedLegalActions = ctrl.getLegalActions();
             for (int i = 0; i < cachedLegalActions.size(); i++) {
                 if (i > 0) sb.append(',');
@@ -1397,9 +1515,8 @@ public class HeadlessGymServer {
                 if (i > 0) sb.append(',');
                 sb.append("{\"kind\":4,\"src_type\":3,\"src_idx\":").append(i).append(",\"tgt_type\":0,\"tgt_idx\":-1}");
             }
-        } else if ("LEVEL_END_HERO".equals(phase) || "LEVEL_END_ITEM".equals(phase)) {
-            int nOpts = ctrl.getPendingChoiceOptions().size();
-            for (int i = 0; i < nOpts; i++) {
+        } else if ("LEVEL_END_HERO".equals(phase) || "LEVEL_END_ITEM".equals(phase) || "LEVEL_END_EVENT".equals(phase)) {
+            for (int i = 0; i < decisionCodes.size(); i++) {
                 if (i > 0) sb.append(',');
                 sb.append("{\"kind\":3,\"src_type\":3,\"src_idx\":").append(i).append(",\"tgt_type\":0,\"tgt_idx\":-1}");
             }
@@ -1408,6 +1525,321 @@ public class HeadlessGymServer {
 
         sb.append('}');
         return sb.toString();
+    }
+
+    private void appendDecisionOptionsJson(
+            StringBuilder sb,
+            HeadlessBattleController.PendingDecision pd,
+            List<Integer> decisionCodes,
+            DungeonContext ctx
+    ) {
+        if (pd == null || decisionCodes == null || decisionCodes.isEmpty()) return;
+        List<Hero> partyHeroes = (ctx != null && ctx.getParty() != null) ? ctx.getParty().getHeroes() : new ArrayList<>();
+
+        if (pd.kind == HeadlessBattleController.PendingDecision.Kind.CHOICE && pd.rawPhase instanceof ChoicePhase) {
+            List<Choosable> opts = ((ChoicePhase) pd.rawPhase).getOptions();
+            for (int aPos = 0; aPos < decisionCodes.size(); aPos++) {
+                if (aPos > 0) sb.append(',');
+                int code = decisionCodes.get(aPos);
+                if (code >= 0 && opts != null && code < opts.size()) {
+                    Choosable c = opts.get(code);
+                    appendSingleChoosableOptionJson(sb, c, code, partyHeroes, ctx);
+                } else if (code == -10) {
+                    // Accept entire Optional ChoicePhase offer
+                    appendCompositeOfferOptionJson(sb, 6, opts, null, 0, 0, -1, -1, ctx);
+                } else if (code == -11) {
+                    // Decline Optional ChoicePhase offer
+                    appendEmptyControlOptionJson(sb, 7, -1, -1, 0f);
+                } else {
+                    // code == -20: Confirm multi-pick / PointBuy
+                    appendEmptyControlOptionJson(sb, 8, -1, -1, 0f);
+                }
+            }
+            return;
+        }
+
+        // Non-ChoicePhase event phases: decisionCodes are [-10 (Accept), -11 (Decline)]
+        for (int aPos = 0; aPos < decisionCodes.size(); aPos++) {
+            if (aPos > 0) sb.append(',');
+            int code = decisionCodes.get(aPos);
+            if (code == -11) {
+                appendEmptyControlOptionJson(sb, 7, -1, -1, 0f);
+                continue;
+            }
+            switch (pd.kind) {
+                case TRADE: {
+                    List<Choosable> gain = HeadlessBattleController.getTradePhaseGain(pd.rawPhase);
+                    appendCompositeOfferOptionJson(sb, 6, gain, null, 0, 0, -1, -1, ctx);
+                    break;
+                }
+                case CHALLENGE: {
+                    ChallengePhase cp = (ChallengePhase) pd.rawPhase;
+                    ChallengeType ct = cp.getChallengeType();
+                    ChallengeReward cr = HeadlessBattleController.getChallengeReward(cp);
+                    int extraCnt = 0;
+                    int extraHp = 0;
+                    if (ct != null && ct.getMonsterTypes() != null) {
+                        for (MonsterType mt : ct.getMonsterTypes()) {
+                            if (mt != null) {
+                                extraCnt++;
+                                extraHp += Math.max(0, mt.hp);
+                            }
+                        }
+                    }
+                    List<Choosable> rewards = (cr != null && cr.getRewards() != null) ? cr.getRewards() : new ArrayList<>();
+                    appendCompositeOfferOptionJson(sb, 6, rewards, null, extraCnt, extraHp, -1, -1, ctx);
+                    break;
+                }
+                case ITEM_COMBINE: {
+                    ItemCombinePhase.CombineType ct = HeadlessBattleController.getCombineType((ItemCombinePhase) pd.rawPhase);
+                    List<Item> toLose = (ct != null && ctx != null && ctx.getParty() != null)
+                            ? ct.getItemsToLose(new ArrayList<>(ctx.getParty().getItems()))
+                            : new ArrayList<>();
+                    Choosable reward = (ct != null && toLose != null && !toLose.isEmpty()) ? ct.getReward(toLose) : null;
+                    List<Choosable> gainList = new ArrayList<>();
+                    if (reward != null) gainList.add(reward);
+                    List<Choosable> loseList = new ArrayList<>();
+                    if (toLose != null) loseList.addAll(toLose);
+                    appendCompositeOfferOptionJson(sb, 6, gainList, loseList, 0, 0, -1, -1, ctx);
+                    break;
+                }
+                case POSITION_SWAP: {
+                    int[] ab = HeadlessBattleController.getPositionSwapIndices((PositionSwapPhase) pd.rawPhase);
+                    appendEmptyControlOptionJson(sb, 6, ab[0], ab[1], 0f);
+                    break;
+                }
+                case HERO_CHANGE: {
+                    HeroChangePhase hcp = (HeroChangePhase) pd.rawPhase;
+                    int hIdx = HeadlessBattleController.getHeroChangeIndex(hcp);
+                    Hero h = (hIdx >= 0 && hIdx < partyHeroes.size()) ? partyHeroes.get(hIdx) : null;
+                    int col = h != null ? h.getHeroCol().ordinal() : -1;
+                    int tier = h != null ? h.getHeroType().getTier() : 1;
+                    sb.append("{\"type\":6,\"tier\":").append(tier)
+                            .append(",\"col\":").append(col)
+                            .append(",\"hero_idx\":").append(hIdx)
+                            .append(",\"hero2_idx\":-1")
+                            .append(",\"slot_idx\":1,\"prior\":0.0")
+                            .append(",\"choosable_type\":-1,\"is_potion\":0,\"mod_tier\":0.0,\"max_hp\":0")
+                            .append(",\"mod_side_mask\":[1,1,1,1,1,1],\"sides\":[],\"traits\":[],\"kw\":[]")
+                            .append(",\"sub_counts\":[0,0,0,0,0,0,1,1,0,0,0],\"ab\":null}");
+                    break;
+                }
+                default:
+                    appendEmptyControlOptionJson(sb, 6, -1, -1, 0f);
+                    break;
+            }
+        }
+    }
+
+    private void appendEmptyControlOptionJson(StringBuilder sb, int optType, int heroIdx, int hero2Idx, float prior) {
+        sb.append("{\"type\":").append(optType)
+                .append(",\"tier\":0,\"col\":-1")
+                .append(",\"hero_idx\":").append(heroIdx)
+                .append(",\"hero2_idx\":").append(hero2Idx)
+                .append(",\"slot_idx\":0")
+                .append(",\"prior\":").append(String.format(java.util.Locale.US, "%.4f", prior))
+                .append(",\"choosable_type\":-1,\"is_potion\":0,\"mod_tier\":0.0,\"max_hp\":0")
+                .append(",\"mod_side_mask\":[0,0,0,0,0,0],\"sides\":[],\"traits\":[],\"kw\":[]")
+                .append(",\"sub_counts\":[0,0,0,0,0,0,0,0,0,0,0],\"ab\":null}");
+    }
+
+    private void appendSingleChoosableOptionJson(
+            StringBuilder sb,
+            Choosable c,
+            int optIdx,
+            List<Hero> partyHeroes,
+            DungeonContext ctx
+    ) {
+        HeroType ht = null;
+        if (c instanceof HeroType) {
+            ht = (HeroType) c;
+        } else if (c instanceof LevelupHeroChoosable) {
+            ht = ((LevelupHeroChoosable) c).getHeroType();
+        }
+        int optType = (ht != null) ? 0 : (c instanceof Item) ? 1 : (c instanceof Modifier) ? 2 : 3;
+        int tier = c != null ? c.getTier() : 0;
+        int col = (ht != null && ht.heroCol != null) ? ht.heroCol.ordinal() : -1;
+        int heroIdx = -1;
+        float prior = 0f;
+        String cleanName = c != null ? stripTags(c.getName()) : "";
+
+        EntState levelupPreviewState = null;
+        int levelupHpDelta = 0;
+        if (ht != null) {
+            Hero targetHero = (ctx != null && ctx.getParty() != null) ? ctx.getParty().getHeroFor(ht, optIdx) : null;
+            if (targetHero != null) {
+                heroIdx = partyHeroes.indexOf(targetHero);
+            }
+            float[] sideDelta = new float[]{0f};
+            int[] hpDelta = new int[]{0};
+            levelupPreviewState = ctrl.evaluateLevelupHeroState(targetHero, ht, sideDelta, hpDelta);
+            levelupHpDelta = hpDelta[0];
+            float expPrior = expertHeroPriors.getOrDefault(cleanName, 0f);
+            prior = 0.20f * sideDelta[0] + expertPriorWeight * expPrior;
+        } else if (c instanceof Item) {
+            Item it = (Item) c;
+            float bestDelta = 0f;
+            int bestHero = -1;
+            for (int hi = 0; hi < partyHeroes.size(); hi++) {
+                float d = ctrl.evaluateItemEquipDelta(partyHeroes.get(hi), it);
+                if (Float.isFinite(d) && (bestHero < 0 || d > bestDelta)) {
+                    bestDelta = d;
+                    bestHero = hi;
+                }
+            }
+            if (!Float.isFinite(bestDelta)) bestDelta = 0f;
+            heroIdx = bestHero;
+            float expPrior = expertItemPriors.getOrDefault(cleanName, 0f);
+            prior = 0.35f * bestDelta + expertPriorWeight * expPrior;
+        } else if (c instanceof Modifier) {
+            prior = expertPriorWeight * expertModPriors.getOrDefault(cleanName, 0f);
+            if (Math.abs(prior) < 1e-5f && c.getModTier() != 0f) {
+                prior = 0.12f * c.getModTier();
+            }
+        } else if (c != null) {
+            prior = expertPriorWeight * (c.isPositive() ? 0.15f * Math.max(0, tier) : -0.3f);
+        }
+
+        sb.append("{\"type\":").append(optType)
+                .append(",\"tier\":").append(tier)
+                .append(",\"col\":").append(col)
+                .append(",\"hero_idx\":").append(heroIdx)
+                .append(",\"hero2_idx\":-1")
+                .append(",\"slot_idx\":").append(c != null && c.isPositive() ? 1 : 0)
+                .append(",\"prior\":").append(String.format(java.util.Locale.US, "%.4f", prior));
+        appendOptionDetailJsonStatic(sb, c, ctx, ctrl.getPresent(), levelupPreviewState, levelupHpDelta);
+        sb.append('}');
+    }
+
+    private void appendCompositeOfferOptionJson(
+            StringBuilder sb,
+            int optType,
+            List<Choosable> gainList,
+            List<Choosable> loseList,
+            int extraMonCnt,
+            int extraMonHp,
+            int heroIdx,
+            int hero2Idx,
+            DungeonContext ctx
+    ) {
+        List<HeroType> heroTypes = new ArrayList<>();
+        List<int[]> primTuples = new ArrayList<>();
+        List<Integer> kwOrds = new ArrayList<>();
+        List<Ability> abilities = new ArrayList<>();
+        float[] subCounts = new float[11];
+        float modTierSum = 0f;
+        float prior = 0f;
+
+        if (gainList != null) {
+            for (Choosable g : gainList) {
+                if (g == null) continue;
+                modTierSum += g.getModTier();
+                String cn = stripTags(g.getName());
+                if (g instanceof Modifier) {
+                    prior += expertPriorWeight * expertModPriors.getOrDefault(cn, 0.12f * g.getModTier());
+                } else if (g instanceof Item) {
+                    prior += expertPriorWeight * expertItemPriors.getOrDefault(cn, 0.15f * g.getTier());
+                } else {
+                    prior += 0.10f * g.getModTier();
+                }
+                collectChoosableDetailsStatic(g, 0, ctx, false, heroTypes, primTuples, kwOrds, abilities, subCounts);
+            }
+        }
+        if (loseList != null) {
+            for (Choosable l : loseList) {
+                if (l == null) continue;
+                modTierSum -= Math.abs(l.getModTier());
+                prior -= 0.15f * Math.max(0, l.getTier());
+                collectChoosableDetailsStatic(l, 0, ctx, true, heroTypes, primTuples, kwOrds, abilities, subCounts);
+            }
+        }
+        if (extraMonCnt > 0) {
+            subCounts[9] = extraMonCnt;
+            subCounts[10] = extraMonHp;
+            prior -= 0.04f * extraMonHp;
+        }
+
+        sb.append("{\"type\":").append(optType)
+                .append(",\"tier\":").append(Math.round(modTierSum))
+                .append(",\"col\":-1")
+                .append(",\"hero_idx\":").append(heroIdx)
+                .append(",\"hero2_idx\":").append(hero2Idx)
+                .append(",\"slot_idx\":").append(modTierSum >= 0f ? 1 : 0)
+                .append(",\"prior\":").append(String.format(java.util.Locale.US, "%.4f", prior))
+                .append(",\"choosable_type\":-1,\"is_potion\":0")
+                .append(",\"mod_tier\":").append(modTierSum)
+                .append(",\"max_hp\":0")
+                .append(",\"mod_side_mask\":[0,0,0,0,0,0],\"sides\":[]");
+        sb.append(",\"traits\":");
+        appendTupleListJson(sb, primTuples, 12);
+        sb.append(",\"kw\":[");
+        for (int i = 0; i < Math.min(8, kwOrds.size()); i++) {
+            if (i > 0) sb.append(',');
+            sb.append(kwOrds.get(i));
+        }
+        sb.append("],\"sub_counts\":[");
+        for (int i = 0; i < subCounts.length; i++) {
+            if (i > 0) sb.append(',');
+            sb.append(subCounts[i]);
+        }
+        sb.append("],\"ab\":null}");
+    }
+
+    private static void appendEquipPreviewOptionDetailJson(
+            StringBuilder sb,
+            Item it,
+            Eff[] changedSides,
+            int maxHpDelta,
+            DungeonContext ctx
+    ) {
+        int[] modSideMask = extractItemModSideMask(it);
+        boolean anyChanged = false;
+        if (changedSides != null) {
+            for (int i = 0; i < Math.min(6, changedSides.length); i++) {
+                if (changedSides[i] != null) {
+                    modSideMask[i] = 1;
+                    anyChanged = true;
+                }
+            }
+        }
+        List<int[]> primTuples = new ArrayList<>();
+        for (Personal p : it.getPersonals()) {
+            decomposePersonal(p, 1, 0, 0, 0, 0, primTuples, 0);
+        }
+        List<Keyword> kws = it.getReferencedKeywords();
+        Ability ab = it.getAbility();
+
+        sb.append(",\"choosable_type\":").append(ChoosableType.Item.ordinal());
+        sb.append(",\"is_potion\":").append(it.isPotion() ? 1 : 0);
+        sb.append(",\"mod_tier\":").append(it.getModTier());
+        sb.append(",\"max_hp\":").append(maxHpDelta);
+        sb.append(",\"mod_side_mask\":[");
+        for (int i = 0; i < 6; i++) {
+            if (i > 0) sb.append(',');
+            sb.append(modSideMask[i]);
+        }
+        sb.append("],\"sides\":[");
+        if (anyChanged && changedSides != null) {
+            for (int i = 0; i < 6; i++) {
+                if (i > 0) sb.append(',');
+                if (i < changedSides.length && changedSides[i] != null) {
+                    appendEffJson(sb, changedSides[i]);
+                } else {
+                    sb.append("null");
+                }
+            }
+        }
+        sb.append("],\"traits\":");
+        appendTupleListJson(sb, primTuples, 12);
+        sb.append(",\"kw\":[");
+        if (kws != null) {
+            for (int i = 0; i < Math.min(8, kws.size()); i++) {
+                if (i > 0) sb.append(',');
+                sb.append(kws.get(i).ordinal());
+            }
+        }
+        sb.append("],\"sub_counts\":[1,").append(Math.max(0, it.getTier())).append(",0,0,0,0,0,0,0,0,0]");
+        appendOptionAbilityFieldJson(sb, ab, null);
     }
 
     public static void appendGlobalEndTurnSummary(StringBuilder sb, Snapshot present, Snapshot future) {
@@ -1433,60 +1865,105 @@ public class HeadlessGymServer {
     }
 
     public static void appendHeroJson(StringBuilder sb, Hero h, EntState hs, EntState fhs, boolean isUsed, boolean isEquipTarget, int openSlots) {
-        sb.append("{\"hp\":").append(hs.getHp());
-        sb.append(",\"max_hp\":").append(hs.getMaxHp());
-        sb.append(",\"shields\":").append(hs.getShields());
-        sb.append(",\"poison\":").append(hs.getPoisonDamageTaken());
-        sb.append(",\"incoming\":").append(hs.getIncomingDamage());
-        sb.append(",\"future_hp\":").append(fhs != null ? fhs.getHp() : hs.getHp());
-        sb.append(",\"future_dead\":").append(fhs != null && fhs.isDead() ? 1 : 0);
-        sb.append(",\"in_buffs\":").append(fhs != null && fhs.hasIncomingBuffs() ? 1 : 0);
-        sb.append(",\"buffs\":").append(hs.numBuffs());
-        sb.append(",\"col\":").append(h.getHeroType().heroCol.ordinal());
-        sb.append(",\"size\":").append(h.getSize().ordinal());
-        sb.append(",\"tier\":").append(h.getHeroType().getTier());
-        sb.append(",\"dead\":").append(hs.isDead() ? 1 : 0);
-        sb.append(",\"used\":").append(isUsed ? 1 : 0);
-        sb.append(",\"locked\":").append(h.getDie().getState() == Die.DieState.Locked ? 1 : 0);
-        int upIdx = h.getDie().getSideIndex();
-        sb.append(",\"up_idx\":").append(upIdx);
-        sb.append(",\"is_equip_target\":").append(isEquipTarget ? 1 : 0);
-        sb.append(",\"open_slots\":").append(openSlots);
+        appendHeroJson(sb, h, hs, fhs, isUsed, isEquipTarget, openSlots, 0, 5, false);
+    }
+
+    public static void appendHeroJson(
+            StringBuilder sb,
+            Hero h,
+            EntState hs,
+            EntState fhs,
+            boolean isUsed,
+            boolean isEquipTarget,
+            int openSlots,
+            int slotIdx,
+            int totalHeroes,
+            boolean isNonBattle
+    ) {
+        boolean dead = !isNonBattle && hs.isDead();
+        int hp = dead ? 0 : Math.max(0, hs.getHp());
+        int maxHp = Math.max(1, hs.getMaxHp());
+        int shields = dead ? 0 : hs.getShields();
+        int poison = dead ? 0 : hs.getPoisonDamageTaken();
+        int incoming = dead ? 0 : hs.getIncomingDamage();
+        int futureHp = dead ? 0 : (fhs != null ? fhs.getHp() : hp);
+        int futureDead = dead ? 1 : (fhs != null && fhs.isDead() ? 1 : 0);
+        int locked = (!dead && !isNonBattle && h.getDie().getState() == Die.DieState.Locked) ? 1 : 0;
+        int canReroll = (!dead && !isNonBattle && !hs.isAutoLock()) ? 1 : 0;
+        int upIdx = isNonBattle ? 0 : h.getDie().getSideIndex();
 
         List<Personal> personals = hs.getActivePersonals();
         int regen = 0;
         int dodge = 0;
         int keepShields = 0;
         int backRow = 0;
+        int isPerma = 0;
+        boolean avoidPenalty = false;
         for (Personal p : personals) {
             Integer rg = p.getRegen();
             if (rg != null) regen += rg;
             if (p.dodgeAttack()) dodge = 1;
             if (p.keepShields()) keepShields = 1;
             if (p.backRow()) backRow = 1;
+            if (p.stopResurrect()) isPerma = 1;
+            if (p.avoidDeathPenalty()) avoidPenalty = true;
         }
-        int inPoison = fhs != null ? Math.max(0, fhs.getPoisonDamageTaken() - hs.getPoisonDamageTaken()) : 0;
-        int futureBuffsDelta = fhs != null ? (fhs.numBuffs() - hs.numBuffs()) : 0;
-        int stunned = hs.isStunned() ? 1 : 0;
-        int cleansable = hs.hasCleansableBuffs() ? 1 : 0;
+        if (dead) regen = 0;
+        int diedPenalty = ((hs.getDeathsForStats() > 0 && !avoidPenalty) || h.isDiedLastRound()) ? 1 : 0;
+        int inPoison = (!dead && fhs != null) ? Math.max(0, fhs.getPoisonDamageTaken() - hs.getPoisonDamageTaken()) : 0;
+        int futureBuffsDelta = (!dead && fhs != null) ? (fhs.numBuffs() - hs.numBuffs()) : 0;
+        int stunned = (!dead && hs.isStunned()) ? 1 : 0;
+        int cleansable = (!dead && hs.hasCleansableBuffs()) ? 1 : 0;
 
-        List<EntSideState> sides = hs.getAllSideStates();
-        int selfDmg = 0;
-        if (!hs.isDead() && !isUsed && upIdx >= 0 && upIdx < sides.size()) {
-            Eff upEff = sides.get(upIdx).getCalculatedEffect();
-            if (upEff != null && upEff.getType() != EffType.空白) {
-                int ev = upEff.getValue() == -999 ? 0 : Math.max(0, upEff.getValue());
-                if (upEff.hasKeyword(Keyword.死亡)) {
-                    selfDmg = Math.max(99, hs.getMaxHp() + hs.getShields());
-                } else if (upEff.hasKeyword(Keyword.疼痛)) {
-                    selfDmg = ev;
-                } else if (upEff.isFriendly() && upEff.getTargetingType() == TargetingType.Self && upEff.getType() == EffType.伤害) {
-                    selfDmg = ev;
+        List<Item> eqItems = h.getItems();
+        int eqCnt = eqItems != null ? eqItems.size() : 0;
+        int eqTierSum = 0;
+        int hasForced = 0;
+        if (eqItems != null) {
+            for (Item it : eqItems) {
+                if (it != null) {
+                    if (it.hasTier()) eqTierSum += it.getTier();
+                    if (it.isForceEquip()) hasForced = 1;
                 }
             }
         }
-        int selfLethal = (selfDmg > 0 && !hs.isDead() && (hs.getHp() + hs.getShields() - hs.getIncomingDamage() - selfDmg) <= 0) ? 1 : 0;
 
+        List<EntSideState> sides = hs.getAllSideStates();
+        int cantripUp = 0;
+        if (!dead && !isNonBattle && upIdx >= 0 && upIdx < sides.size()) {
+            Eff upEff = sides.get(upIdx).getCalculatedEffect();
+            if (upEff != null && upEff.getType() != EffType.空白 && upEff.hasKeyword(Keyword.戏法)) {
+                cantripUp = 1;
+            }
+        }
+
+        sb.append("{\"hp\":").append(hp);
+        sb.append(",\"max_hp\":").append(maxHp);
+        sb.append(",\"shields\":").append(shields);
+        sb.append(",\"poison\":").append(poison);
+        sb.append(",\"incoming\":").append(incoming);
+        sb.append(",\"future_hp\":").append(futureHp);
+        sb.append(",\"future_dead\":").append(futureDead);
+        sb.append(",\"in_buffs\":").append(!dead && fhs != null && fhs.hasIncomingBuffs() ? 1 : 0);
+        sb.append(",\"buffs\":").append(dead ? 0 : hs.numBuffs());
+        sb.append(",\"col\":").append(h.getHeroType().heroCol.ordinal());
+        sb.append(",\"size\":").append(h.getSize().ordinal());
+        sb.append(",\"tier\":").append(h.getHeroType().getTier());
+        sb.append(",\"dead\":").append(dead ? 1 : 0);
+        sb.append(",\"used\":").append(dead ? 0 : (isUsed ? 1 : 0));
+        sb.append(",\"locked\":").append(locked);
+        sb.append(",\"can_reroll\":").append(canReroll);
+        sb.append(",\"up_idx\":").append(upIdx);
+        sb.append(",\"slot\":").append(slotIdx);
+        sb.append(",\"party_size\":").append(Math.max(1, totalHeroes));
+        sb.append(",\"is_equip_target\":").append(isEquipTarget ? 1 : 0);
+        sb.append(",\"open_slots\":").append(openSlots);
+        sb.append(",\"eq_cnt\":").append(eqCnt);
+        sb.append(",\"eq_tier\":").append(eqTierSum);
+        sb.append(",\"has_forced\":").append(hasForced);
+        sb.append(",\"is_perma\":").append(isPerma);
+        sb.append(",\"died_penalty\":").append(diedPenalty);
+        sb.append(",\"cantrip_up\":").append(cantripUp);
         sb.append(",\"regen\":").append(regen);
         sb.append(",\"in_poison\":").append(inPoison);
         sb.append(",\"future_buffs_d\":").append(futureBuffsDelta);
@@ -1495,11 +1972,9 @@ public class HeadlessGymServer {
         sb.append(",\"keep_shields\":").append(keepShields);
         sb.append(",\"back_row\":").append(backRow);
         sb.append(",\"cleansable\":").append(cleansable);
-        sb.append(",\"self_dmg\":").append(selfDmg);
-        sb.append(",\"self_lethal\":").append(selfLethal);
 
         // 6 sides
-        String upDesc = (upIdx >= 0 && upIdx < sides.size()) ? sides.get(upIdx).describe() : "";
+        String upDesc = (!dead && !isNonBattle && upIdx >= 0 && upIdx < sides.size()) ? sides.get(upIdx).describe() : "";
         sb.append(",\"up_desc\":").append(jsonStr(upDesc));
         sb.append(",\"sides\":[");
         for (int i = 0; i < sides.size(); i++) {
@@ -1508,67 +1983,114 @@ public class HeadlessGymServer {
         }
         sb.append(']');
 
-        // Personals / traits
+        // Personals / traits (AST primitive tuples)
         sb.append(",\"traits\":");
-        appendTraitsJson(sb, personals);
+        appendTraitsJson(sb, dead ? null : personals);
         sb.append('}');
     }
 
     public static void appendPreviewMonsterJson(StringBuilder sb, EntState ms) {
-        appendPreviewMonsterJson(sb, ms, false);
+        appendPreviewMonsterJson(sb, ms, false, 0, 1);
     }
 
     public static void appendPreviewMonsterJson(StringBuilder sb, EntState ms, boolean isReinforcement) {
+        appendPreviewMonsterJson(sb, ms, isReinforcement, 0, 1);
+    }
+
+    public static void appendPreviewMonsterJson(StringBuilder sb, EntState ms, boolean isReinforcement, int slotIdx, int totalMons) {
         Ent m = ms.getEnt();
+        int backRow = 0;
+        for (Personal p : ms.getActivePersonals()) {
+            if (p.backRow()) {
+                backRow = 1;
+                break;
+            }
+        }
         sb.append("{\"hp\":").append(ms.getHp());
         sb.append(",\"max_hp\":").append(ms.getMaxHp());
         sb.append(",\"shields\":0,\"poison\":0");
         sb.append(",\"size\":").append(m.getSize().ordinal());
         sb.append(",\"dead\":0");
+        sb.append(",\"slot\":").append(slotIdx);
+        sb.append(",\"team_size\":").append(Math.max(1, totalMons));
+        sb.append(",\"back_row\":").append(backRow);
+        sb.append(",\"stunned\":0");
         sb.append(",\"imm_phys\":").append(ms.immuneToDamage(false) ? 1 : 0);
         sb.append(",\"imm_spell\":").append(ms.immuneToDamage(true) ? 1 : 0);
         sb.append(",\"trig_pip\":").append(ms.getMinTriggerPipHp());
-        sb.append(",\"up_eff\":null,\"up_desc\":\"\",\"tgt_hero\":-1,\"tgt_heroes\":[],\"total_dmg\":0,\"threatens_lethal\":0,\"summon_cnt\":0,\"summon_hp\":0,\"summon_sz\":0");
+        sb.append(",\"up_eff\":null,\"up_desc\":\"\",\"tgt_hero\":-1,\"tgt_heroes\":[],\"summon_cnt\":0,\"summon_hp\":0,\"summon_sz\":0");
         sb.append(",\"is_reinforcement\":").append(isReinforcement ? 1 : 0);
-        sb.append(",\"traits\":");
+        sb.append(",\"sides\":[");
+        List<EntSideState> sides = ms.getAllSideStates();
+        for (int i = 0; i < sides.size(); i++) {
+            if (i > 0) sb.append(',');
+            appendSideEffJson(sb, sides.get(i), m.getEntType());
+        }
+        sb.append("],\"traits\":");
         appendTraitsJson(sb, ms.getActivePersonals());
         sb.append('}');
     }
 
     public static void appendMonsterJson(StringBuilder sb, EntState ms, Snapshot present, Snapshot future, List<Ent> heroEnts) {
-        Ent m = ms.getEnt();
-        sb.append("{\"hp\":").append(ms.getHp());
-        sb.append(",\"max_hp\":").append(ms.getMaxHp());
-        sb.append(",\"shields\":").append(ms.getShields());
-        sb.append(",\"poison\":").append(ms.getPoisonDamageTaken());
-        sb.append(",\"size\":").append(m.getSize().ordinal());
-        sb.append(",\"dead\":").append((ms.isDead() || ms.isFled()) ? 1 : 0);
-        sb.append(",\"imm_phys\":").append(ms.immuneToDamage(false) ? 1 : 0);
-        sb.append(",\"imm_spell\":").append(ms.immuneToDamage(true) ? 1 : 0);
-        sb.append(",\"trig_pip\":").append(ms.getMinTriggerPipHp());
+        appendMonsterJson(sb, ms, present, future, heroEnts, 0, 1);
+    }
 
-        // Current die side
-        int upIdx = m.getDie().getSideIndex();
+    public static void appendMonsterJson(
+            StringBuilder sb,
+            EntState ms,
+            Snapshot present,
+            Snapshot future,
+            List<Ent> heroEnts,
+            int slotIdx,
+            int totalMons
+    ) {
+        Ent m = ms.getEnt();
+        boolean dead = ms.isDead() || ms.isFled();
+        int backRow = 0;
+        List<Personal> personals = ms.getActivePersonals();
+        if (!dead) {
+            for (Personal p : personals) {
+                if (p.backRow()) {
+                    backRow = 1;
+                    break;
+                }
+            }
+        }
+        sb.append("{\"hp\":").append(dead ? 0 : Math.max(0, ms.getHp()));
+        sb.append(",\"max_hp\":").append(Math.max(1, ms.getMaxHp()));
+        sb.append(",\"shields\":").append(dead ? 0 : ms.getShields());
+        sb.append(",\"poison\":").append(dead ? 0 : ms.getPoisonDamageTaken());
+        sb.append(",\"size\":").append(m.getSize().ordinal());
+        sb.append(",\"dead\":").append(dead ? 1 : 0);
+        sb.append(",\"slot\":").append(slotIdx);
+        sb.append(",\"team_size\":").append(Math.max(1, totalMons));
+        sb.append(",\"back_row\":").append(backRow);
+        sb.append(",\"stunned\":").append(!dead && ms.isStunned() ? 1 : 0);
+        sb.append(",\"imm_phys\":").append(!dead && ms.immuneToDamage(false) ? 1 : 0);
+        sb.append(",\"imm_spell\":").append(!dead && ms.immuneToDamage(true) ? 1 : 0);
+        sb.append(",\"trig_pip\":").append(dead ? 0 : ms.getMinTriggerPipHp());
+
+        // Current die side (strictly null if dead/fled so corpses carry zero phantom intent)
         List<EntSideState> sides = ms.getAllSideStates();
-        EntSideState upSide = (upIdx >= 0 && upIdx < sides.size()) ? sides.get(upIdx) : null;
+        int upIdx = m.getDie().getSideIndex();
+        EntSideState upSide = (!dead && upIdx >= 0 && upIdx < sides.size()) ? sides.get(upIdx) : null;
         Eff upEff = upSide != null ? upSide.getCalculatedEffect() : null;
         sb.append(",\"up_eff\":");
-        appendEffJson(sb, upEff, upSide);
-        String upDesc = upSide != null ? upSide.describe() : "";
+        if (dead || upEff == null) {
+            sb.append("null");
+        } else {
+            appendEffJson(sb, upEff, upSide);
+        }
+        String upDesc = (!dead && upSide != null) ? upSide.describe() : "";
         sb.append(",\"up_desc\":").append(jsonStr(upDesc));
 
         // All target hero indices from Snapshot.getAllTargeters
         List<Integer> tgtHeroes = new ArrayList<>();
-        int threatensLethal = 0;
-        for (int i = 0; i < heroEnts.size(); i++) {
-            List<Ent> targeters = present.getAllTargeters(heroEnts.get(i), true);
-            if (targeters != null && targeters.contains(m)) {
-                tgtHeroes.add(i);
-                if (future != null) {
-                    EntState fhs = future.getState(heroEnts.get(i));
-                    if (fhs != null && fhs.isDead()) {
-                        threatensLethal = 1;
-                    }
+        if (!dead && present != null) {
+            for (int i = 0; i < heroEnts.size(); i++) {
+                List<Ent> targeters = present.getAllTargeters(heroEnts.get(i), true);
+                if (targeters != null && targeters.contains(m)) {
+                    tgtHeroes.add(i);
                 }
             }
         }
@@ -1581,38 +2103,39 @@ public class HeadlessGymServer {
         }
         sb.append(']');
 
-        int totalDmg = 0;
         int summonCnt = 0;
         int summonHp = 0;
         int summonSz = 0;
-        if (upEff != null && !ms.isDead() && !ms.isFled() && !ms.isStunned()) {
-            if (upEff.getType() == EffType.伤害 && !upEff.isFriendly()) {
-                int ev = upEff.getValue() == -999 ? 0 : Math.max(0, upEff.getValue());
-                totalDmg = ev * Math.max(1, tgtHeroes.size());
-            }
-            if (upEff.getType() == EffType.召唤) {
-                try {
-                    List<Ent> summons = upEff.getSummons();
-                    if (summons != null && !summons.isEmpty()) {
-                        summonCnt = summons.size();
-                        Ent s0 = summons.get(0);
-                        summonHp = s0.entType != null ? Math.max(0, s0.entType.hp) : 0;
-                        summonSz = s0.getSize() != null ? s0.getSize().ordinal() : 0;
-                    }
-                } catch (Exception ignored) {
+        if (!dead && upEff != null && !ms.isStunned() && upEff.getType() == EffType.召唤) {
+            try {
+                List<Ent> summons = upEff.getSummons();
+                if (summons != null && !summons.isEmpty()) {
+                    summonCnt = summons.size();
+                    Ent s0 = summons.get(0);
+                    summonHp = s0.entType != null ? Math.max(0, s0.entType.hp) : 0;
+                    summonSz = s0.getSize() != null ? s0.getSize().ordinal() : 0;
                 }
+            } catch (Exception ignored) {
             }
         }
-        sb.append(",\"total_dmg\":").append(totalDmg);
-        sb.append(",\"threatens_lethal\":").append(threatensLethal);
         sb.append(",\"summon_cnt\":").append(summonCnt);
         sb.append(",\"summon_hp\":").append(summonHp);
         sb.append(",\"summon_sz\":").append(summonSz);
         sb.append(",\"is_reinforcement\":0");
 
+        // Monster 6 sides (complete public die distribution)
+        sb.append(",\"sides\":[");
+        if (!dead) {
+            for (int i = 0; i < sides.size(); i++) {
+                if (i > 0) sb.append(',');
+                appendSideEffJson(sb, sides.get(i), m.getEntType());
+            }
+        }
+        sb.append(']');
+
         // Personals / traits
         sb.append(",\"traits\":");
-        appendTraitsJson(sb, ms.getActivePersonals());
+        appendTraitsJson(sb, dead ? null : personals);
         sb.append('}');
     }
 
@@ -1621,16 +2144,39 @@ public class HeadlessGymServer {
         EffType et = eff.getType();
         if (et != EffType.空白) return et.ordinal();
         int base = EffType.values().length;
+        // 1) Check internal locale-independent sprite region name first
+        if (sideState != null) {
+            try {
+                TextureRegion tr = sideState.getCalculatedTexture();
+                if (tr instanceof TextureAtlas.AtlasRegion) {
+                    String rn = ((TextureAtlas.AtlasRegion) tr).name;
+                    if (rn != null) {
+                        String low = rn.toLowerCase(java.util.Locale.ROOT);
+                        if (low.contains("petrif")) return base;
+                        if (low.contains("exert")) return base + 1;
+                        if (low.contains("single") || low.contains("used") || low.contains("spent")) return base + 2;
+                        if (low.contains("item")) return base + 3;
+                        if (low.contains("curse")) return base + 4;
+                        if (low.contains("stasis")) return base + 5;
+                        if (low.contains("stuck")) return base + 6;
+                        if (low.contains("fumble")) return base + 7;
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        // 2) Fallback to description matching (CN + EN)
         String desc = sideState != null ? stripTags(sideState.describe()) : stripTags(eff.describe());
-        if (desc.contains("石化")) return base;
-        if (desc.contains("耗竭")) return base + 1;
-        if (desc.contains("消耗") || desc.contains("单次")) return base + 2;
-        if (desc.contains("物品")) return base + 3;
-        if (desc.contains("诅咒")) return base + 4;
-        if (desc.contains("静滞")) return base + 5;
-        if (desc.contains("卡住")) return base + 6;
-        if (desc.contains("失手")) return base + 7;
-        if (!desc.isEmpty() && !"空白".equals(desc)) return base + 8;
+        String lowDesc = desc.toLowerCase(java.util.Locale.ROOT);
+        if (desc.contains("石化") || lowDesc.contains("petrif")) return base;
+        if (desc.contains("耗竭") || lowDesc.contains("exert")) return base + 1;
+        if (desc.contains("消耗") || desc.contains("单次") || lowDesc.contains("used") || lowDesc.contains("single")) return base + 2;
+        if (desc.contains("物品") || lowDesc.contains("item")) return base + 3;
+        if (desc.contains("诅咒") || lowDesc.contains("curse")) return base + 4;
+        if (desc.contains("静滞") || lowDesc.contains("stasis")) return base + 5;
+        if (desc.contains("卡住") || lowDesc.contains("stuck")) return base + 6;
+        if (desc.contains("失手") || lowDesc.contains("fumble")) return base + 7;
+        if (!desc.isEmpty() && !"空白".equals(desc) && !"blank".equals(lowDesc)) return base + 8;
         return et.ordinal();
     }
 
@@ -1640,7 +2186,7 @@ public class HeadlessGymServer {
 
     public static void appendSideEffJson(StringBuilder sb, EntSideState ss, EntType entType) {
         if (ss == null) {
-            sb.append("{\"t\":0,\"v\":0,\"kw\":[],\"fr\":0,\"tgt\":0,\"orig_t\":0,\"orig_v\":0,\"val\":0.0}");
+            sb.append("{\"t\":0,\"v\":0,\"kw\":[],\"fr\":0,\"tgt\":0,\"orig_t\":-1,\"orig_v\":0,\"val\":0.0}");
             return;
         }
         Eff eff = ss.getCalculatedEffect();
@@ -1650,7 +2196,7 @@ public class HeadlessGymServer {
         boolean isExerted = (calcOrd == base + 1);
         boolean isSpent = (calcOrd == base + 2);
         boolean isWeakened = (!isSpent && ss.getTotalBonus() < 0 && eff != null && eff.getType() != EffType.空白);
-        int origT = 0;
+        int origT = -1;
         int origV = 0;
         if (isPetrified || isExerted || isWeakened) {
             Eff orig = ss.getOriginal() != null ? ss.getOriginal().getBaseEffect() : null;
@@ -1735,14 +2281,21 @@ public class HeadlessGymServer {
         else sb.append("null");
     }
 
+    // =========================================================================
+    // Game-Engine AST Trigger Primitive Decomposer (Personal & Global/Modifier)
+    // Tuple format (13 ints):
+    // [scope, filter_arg, when, cond, side_bits, op, val, turns, eff_t, eff_v, eff_fr, eff_tgt, kw_id]
+    // Zero hashCode() % 512 collisions; shares EffType & Keyword primitives directly!
+    // =========================================================================
+
     private static Field findPersonalValField(Class<?> cls) {
         Field cached = PERSONAL_VAL_FIELD_CACHE.get(cls);
         if (cached != null) return cached == NO_VAL_FIELD ? null : cached;
-        String[] pref = {"amount", "value", "val", "num", "pips", "damage", "shield", "sides", "tier", "bonus", "level"};
+        String[] pref = {"amount", "value", "val", "num", "pips", "damage", "shield", "sides", "tier", "bonus", "level", "max", "pip"};
         Field found = null;
         for (String name : pref) {
             Class<?> c = cls;
-            while (c != null && c != Personal.class && c != Object.class) {
+            while (c != null && c != Personal.class && c != Global.class && c != Object.class) {
                 try {
                     Field f = c.getDeclaredField(name);
                     Class<?> ft = f.getType();
@@ -1761,49 +2314,519 @@ public class HeadlessGymServer {
         return found;
     }
 
-    public static int[] extractPersonalTuple(Personal p) {
-        int id = Math.floorMod(p.getClass().getSimpleName().hashCode(), 512);
-        int isTemp = (p.buff != null) ? 1 : 0;
-        int turns = (p.buff == null) ? 0 : (p.buff.isInfinite() ? 99 : Math.max(0, p.buff.turns));
-        int hasVal = 0;
-        int val = 0;
-        Integer pd = p.getPoisonDamage();
-        if (pd != null) {
-            hasVal = 1;
-            val = pd;
-        } else {
-            Integer rg = p.getRegen();
-            if (rg != null) {
-                hasVal = 1;
-                val = rg;
-            } else {
-                Field f = findPersonalValField(p.getClass());
-                if (f != null) {
-                    try {
-                        Object o = f.get(p);
-                        if (o instanceof Number) {
-                            hasVal = 1;
-                            val = Math.round(((Number) o).floatValue());
+    private static int extractNumericField(Object obj, int defVal) {
+        if (obj == null) return defVal;
+        Field f = findPersonalValField(obj.getClass());
+        if (f != null) {
+            try {
+                Object o = f.get(obj);
+                if (o instanceof Number) {
+                    return Math.round(((Number) o).floatValue());
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return defVal;
+    }
+
+    private static int[] makePrimTuple(
+            int scope, int filterArg, int when, int cond, int sideBits,
+            int op, int val, int turns, Eff eff, Keyword explicitKw
+    ) {
+        int effT = 0, effV = 0, effFr = 0, effTgt = 0;
+        int kwId = explicitKw != null ? (explicitKw.ordinal() + 1) : 0;
+        if (eff != null) {
+            effT = resolveEffTypeOrdinal(eff, null) + 1;
+            effV = (eff.getType() == EffType.空白 || eff.getValue() == -999) ? 0 : eff.getValue();
+            effFr = eff.isFriendly() ? 1 : 0;
+            effTgt = eff.getTargetingType() != null ? (eff.getTargetingType().ordinal() + 1) : 1;
+            if (kwId == 0 && eff.getKeywords() != null && !eff.getKeywords().isEmpty()) {
+                kwId = eff.getKeywords().get(0).ordinal() + 1;
+            }
+        }
+        return new int[]{scope, filterArg, when, cond, sideBits, op, val, turns, effT, effV, effFr, effTgt, kwId};
+    }
+
+    private static Eff[] extractContainerEffs(Object container, Class<?> containerCls) {
+        try {
+            Field f = containerCls.getDeclaredField("contents");
+            f.setAccessible(true);
+            Object v = f.get(container);
+            if (v instanceof Eff[]) return (Eff[]) v;
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    @SuppressWarnings("unchecked")
+    public static void decomposePersonal(
+            Personal p,
+            int scope,
+            int filterArg,
+            int outerWhen,
+            int outerCond,
+            int turnsOverride,
+            List<int[]> out,
+            int depth
+    ) {
+        if (p == null || depth > 5 || out.size() >= 12) return;
+        String pkg = p.getClass().getName();
+        if (pkg.contains(".chat.") || pkg.contains(".chatty.") || pkg.contains(".speech.")) return;
+        if (p.buff == null && p.skipNetAndIcon() && !(p instanceof AffectSides) && !(p instanceof LinkedPersonal)) {
+            // Skip internal non-gameplay UI/bookkeeping personals unless they carry real stats
+            if (p.getPoisonDamage() == null && p.getRegen() == null && !p.stopResurrect() && !p.backRow() && !p.dodgeAttack() && !p.keepShields()) {
+                return;
+            }
+        }
+
+        int turns = turnsOverride > 0 ? turnsOverride
+                : (p.buff == null ? 0 : (p.buff.isInfinite() ? 99 : Math.max(1, p.buff.turns)));
+
+        // 1. Unwrap LinkedPersonal decorators (StateCondition, TurnRequirement, OnMyTurn, MultiDifferentPersonal, perN)
+        if (p instanceof LinkedPersonal) {
+            String sname = p.getClass().getSimpleName();
+            int cond = outerCond;
+            int fArg = filterArg;
+            int wh = outerWhen;
+            if (sname.contains("Turn")) {
+                cond = 7;
+                fArg = extractNumericField(p, fArg);
+            } else if (sname.contains("Hp") || sname.contains("Damaged") || sname.contains("Full")) {
+                cond = 5;
+            } else if (sname.contains("Shield")) {
+                cond = 6;
+            } else if (sname.contains("Pos") || sname.contains("Top") || sname.contains("Bot")) {
+                cond = 8;
+            } else if (sname.contains("PerN") || pkg.contains(".perN.")) {
+                cond = 9;
+                fArg = extractNumericField(p, 1);
+            } else if (cond == 0) {
+                cond = 10;
+            }
+            try {
+                Field listField = null;
+                for (Field f : p.getClass().getDeclaredFields()) {
+                    if (List.class.isAssignableFrom(f.getType())) {
+                        f.setAccessible(true);
+                        listField = f;
+                        break;
+                    }
+                }
+                if (listField != null) {
+                    Object lv = listField.get(p);
+                    if (lv instanceof List<?>) {
+                        for (Object child : (List<?>) lv) {
+                            if (child instanceof Personal) {
+                                decomposePersonal((Personal) child, scope, fArg, wh, cond, turns, out, depth + 1);
+                            }
                         }
-                    } catch (Exception ignored) {
+                        return;
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+            Personal inner = ((LinkedPersonal) p).getLinkDebug();
+            if (inner != null && inner != p) {
+                decomposePersonal(inner, scope, fArg, wh, cond, turns, out, depth + 1);
+                return;
+            }
+        }
+
+        // 2. Unwrap AffectSides(conditions, effects) into per-effect side modification primitives
+        if (p instanceof AffectSides) {
+            AffectSides as = (AffectSides) p;
+            int sideBits = 0;
+            int cond = outerCond;
+            int condVal = filterArg;
+            Keyword condKw = null;
+            boolean hasSpecific = false;
+            for (AffectSideCondition c : as.getConditions()) {
+                if (c instanceof SpecificSidesCondition) {
+                    hasSpecific = true;
+                    if (cond == 0) cond = 1;
+                    SpecificSidesType sst = ((SpecificSidesCondition) c).specificSidesType;
+                    if (sst != null && sst.sideIndices != null) {
+                        for (int idx : sst.sideIndices) {
+                            if (idx >= 0 && idx < 6) sideBits |= (1 << idx);
+                        }
+                    }
+                } else {
+                    String cn = c.getClass().getSimpleName();
+                    if (cn.contains("TypeCondition")) cond = 2;
+                    else if (cn.contains("Keyword")) cond = 3;
+                    else if (cn.contains("Value") || cn.contains("Exactly") || cn.contains("OrMore")
+                            || cn.contains("Even") || cn.contains("Prime") || cn.contains("Highest")) {
+                        cond = 4;
+                        condVal = extractNumericField(c, condVal);
+                    } else if (cond == 0) {
+                        cond = 10;
                     }
                 }
             }
+            if (!hasSpecific) sideBits = 63; // all 6 sides
+            List<AffectSideEffect> effs = as.getEffects();
+            if (effs != null && !effs.isEmpty()) {
+                for (AffectSideEffect ase : effs) {
+                    if (out.size() >= 12) break;
+                    if (ase instanceof FlatBonus) {
+                        out.add(makePrimTuple(scope, condVal, 1, cond, sideBits, 2, ((FlatBonus) ase).getSingleBonus(), turns, null, condKw));
+                    } else if (ase instanceof AddKeyword) {
+                        List<Keyword> kws = ((AddKeyword) ase).getKeywordList();
+                        if (kws != null && !kws.isEmpty()) {
+                            for (Keyword kw : kws) {
+                                if (out.size() >= 12) break;
+                                out.add(makePrimTuple(scope, condVal, 1, cond, sideBits, 4, 1, turns, null, kw));
+                            }
+                        } else {
+                            out.add(makePrimTuple(scope, condVal, 1, cond, sideBits, 4, 1, turns, null, condKw));
+                        }
+                    } else if (ase instanceof ReplaceWith) {
+                        EntSide[] rs = ((ReplaceWith) ase).getReplaceSides();
+                        Eff repEff = (rs != null && rs.length > 0 && rs[0] != null) ? rs[0].getBaseEffect() : null;
+                        out.add(makePrimTuple(scope, condVal, 1, cond, sideBits, 6, repEff != null ? repEff.getValue() : 0, turns, repEff, condKw));
+                    } else if (ase instanceof ChangeType) {
+                        Eff dbg = ((ChangeType) ase).debug;
+                        out.add(makePrimTuple(scope, condVal, 1, cond, sideBits, 7, extractNumericField(ase, 1), turns, dbg, condKw));
+                    } else {
+                        String en = ase.getClass().getSimpleName();
+                        int op = 8; // Reorder / Copy / Innate / Shift / Swap
+                        if (en.contains("Remove")) op = 5;
+                        else if (en.contains("Multiply") || en.contains("Set") || en.contains("Prime") || en.contains("Bonus")) op = 3;
+                        else if (en.contains("Blank")) op = 6;
+                        List<Keyword> rk = ase.getReferencedKeywords();
+                        Keyword kw0 = (rk != null && !rk.isEmpty()) ? rk.get(0) : condKw;
+                        out.add(makePrimTuple(scope, condVal, 1, cond, sideBits, op, extractNumericField(ase, 0), turns, null, kw0));
+                    }
+                }
+                return;
+            }
         }
-        return new int[]{id, hasVal, val, isTemp, turns};
+
+        // 3. Unwrap PersonalEffContainer (OnDeathEffect, StartOfTurnSelf, EndOfTurnEff, AfterUseDiceEffect, StartOfCombat, etc.)
+        if (p instanceof PersonalEffContainer) {
+            String sn = p.getClass().getSimpleName();
+            int wh = outerWhen;
+            if (wh == 0) {
+                if (sn.contains("Death") || pkg.contains(".death.")) wh = 9;
+                else if (sn.contains("StartOfCombat")) wh = 3;
+                else if (sn.contains("StartOfTurn")) wh = 4;
+                else if (sn.contains("EndOfTurn")) wh = 5;
+                else if (sn.contains("AfterUse")) wh = 6;
+                else if (sn.contains("Shield") || sn.contains("Heal")) wh = 11;
+                else wh = 2;
+            }
+            Eff[] contents = extractContainerEffs(p, PersonalEffContainer.class);
+            if (contents != null && contents.length > 0) {
+                for (Eff e : contents) {
+                    if (e != null && out.size() < 12) {
+                        int v = (e.getType() == EffType.空白 || e.getValue() == -999) ? 0 : e.getValue();
+                        out.add(makePrimTuple(scope, filterArg, wh, outerCond, 0, 1, v, turns, e, null));
+                    }
+                }
+                return;
+            }
+        }
+
+        // 4. Ability-granting Personal (Spell / Tactic attached via trait/item)
+        Ability ab = p.getAbility();
+        if (ab != null) {
+            Eff abEff = ab.getDerivedEffects();
+            int cost = (ab instanceof Spell) ? ((Spell) ab).getBaseCost() : 0;
+            out.add(makePrimTuple(scope, filterArg, 7, outerCond, 0, 9, cost, turns, abEff, null));
+            return;
+        }
+
+        // 5. Atomic gameplay mechanics on Personal
+        Integer pd = p.getPoisonDamage();
+        if (pd != null && pd != 0) {
+            out.add(makePrimTuple(scope, filterArg, 5, outerCond, 0, 11, pd, turns, null, Keyword.毒素));
+            return;
+        }
+        Integer rg = p.getRegen();
+        if (rg != null && rg != 0) {
+            out.add(makePrimTuple(scope, filterArg, 5, outerCond, 0, 12, rg, turns, null, Keyword.再生));
+            return;
+        }
+        if (p.stopResurrect()) {
+            out.add(makePrimTuple(scope, filterArg, 9, outerCond, 0, 22, 1, turns, null, null));
+            return;
+        }
+        if (p.preventAction()) {
+            out.add(makePrimTuple(scope, filterArg, 2, outerCond, 0, 21, 1, turns, null, null));
+            return;
+        }
+        if (p.dodgeAttack()) {
+            out.add(makePrimTuple(scope, filterArg, 8, outerCond, 0, 18, 1, turns, null, null));
+            return;
+        }
+        if (p.keepShields()) {
+            out.add(makePrimTuple(scope, filterArg, 4, outerCond, 0, 20, 1, turns, null, null));
+            return;
+        }
+        if (p.backRow()) {
+            out.add(makePrimTuple(scope, filterArg, 2, outerCond, 0, 23, 1, turns, null, null));
+            return;
+        }
+        if (p.poisonSpecificImmunity()) {
+            out.add(makePrimTuple(scope, filterArg, 2, outerCond, 0, 19, 1, turns, null, null));
+            return;
+        }
+
+        String sn = p.getClass().getSimpleName();
+        int val = extractNumericField(p, 0);
+        int wh = outerWhen != 0 ? outerWhen : 2;
+        int op = 13;
+        if (pkg.contains(".hp.") || sn.contains("MaxHp") || sn.contains("EmptyMaxHp") || sn.contains("BonusHp")) {
+            op = 10;
+        } else if (sn.contains("Spiky") || sn.contains("OnHit") || pkg.contains(".onHit.")) {
+            wh = 8;
+            op = 14;
+        } else if (sn.contains("Armor") || sn.contains("Tough") || sn.contains("Reduce")) {
+            wh = 8;
+            op = 15;
+        } else if (sn.contains("Stone") || sn.contains("Pip") || pkg.contains(".specialPips.")) {
+            wh = 8;
+            op = 16;
+        } else if (sn.contains("Vulnerable")) {
+            wh = 8;
+            op = 17;
+        } else if (pkg.contains(".immunity.") || sn.contains("Immune") || sn.contains("Undying")) {
+            wh = 8;
+            op = 18;
+        } else if (pkg.contains(".death.") || sn.contains("Death")) {
+            wh = 9;
+            op = 1;
+        } else if (pkg.contains(".startBuffed.") || sn.contains("Start")) {
+            wh = 3;
+            op = 13;
+        } else if (pkg.contains(".position.")) {
+            op = 23;
+        } else if (pkg.contains(".replaceSides.")) {
+            wh = 1;
+            op = 6;
+        }
+        List<Keyword> rk = p.getReferencedKeywords();
+        Keyword kw0 = (rk != null && !rk.isEmpty()) ? rk.get(0) : null;
+        out.add(makePrimTuple(scope, filterArg, wh, outerCond, 0, op, val, turns, null, kw0));
     }
 
-    public static void appendTraitsJson(StringBuilder sb, List<Personal> personals) {
+    public static void decomposeGlobal(
+            Global g,
+            int scope,
+            int filterArg,
+            int outerCond,
+            int fallbackVal,
+            List<int[]> out,
+            int depth
+    ) {
+        if (g == null || depth > 5 || out.size() >= 16) return;
+        String pkg = g.getClass().getName();
+        if (pkg.contains(".speech.")) return;
+
+        if (g instanceof GlobalMulti) {
+            try {
+                Field f = GlobalMulti.class.getDeclaredField("lst");
+                f.setAccessible(true);
+                Object lv = f.get(g);
+                if (lv instanceof List<?>) {
+                    for (Object child : (List<?>) lv) {
+                        if (child instanceof Global) {
+                            decomposeGlobal((Global) child, scope, filterArg, outerCond, fallbackVal, out, depth + 1);
+                        }
+                    }
+                    return;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+
+        if (g instanceof GlobalLinked) {
+            String sn = g.getClass().getSimpleName();
+            int nextScope = scope;
+            int nextFilter = filterArg;
+            int nextCond = outerCond;
+            if (sn.contains("Hero")) {
+                nextScope = sn.contains("Tier") || sn.contains("Pos") || sn.contains("Top") ? 5 : 2;
+                nextFilter = extractNumericField(g, nextFilter);
+            } else if (sn.contains("Monster")) {
+                nextScope = sn.contains("Size") || sn.contains("Except") ? 6 : 3;
+                nextFilter = extractNumericField(g, nextFilter);
+            } else if (sn.contains("Size")) {
+                nextScope = 6;
+                nextFilter = extractNumericField(g, nextFilter);
+            } else if (sn.contains("EveryNth") || pkg.contains(".perN.")) {
+                nextScope = 7;
+                nextFilter = extractNumericField(g, 1);
+            } else if (sn.contains("Turn")) {
+                nextCond = 7;
+                nextFilter = extractNumericField(g, nextFilter);
+            } else if (sn.contains("Positional")) {
+                nextCond = 8;
+                nextFilter = extractNumericField(g, nextFilter);
+            } else if (sn.contains("AllEntities")) {
+                nextScope = 4;
+            }
+            Object link = ((GlobalLinked) g).linkDebug();
+            if (link instanceof Personal) {
+                decomposePersonal((Personal) link, nextScope == 8 ? 4 : nextScope, nextFilter, 0, nextCond, 0, out, depth + 1);
+                return;
+            }
+            if (link instanceof Global && link != g) {
+                decomposeGlobal((Global) link, nextScope, nextFilter, nextCond, fallbackVal, out, depth + 1);
+                return;
+            }
+        }
+
+        if (g instanceof GlobalEffContainer) {
+            String sn = g.getClass().getSimpleName();
+            int wh = sn.contains("EndTurn") ? 5 : (sn.contains("StartOfCombat") ? 3 : 4);
+            Eff[] contents = extractContainerEffs(g, GlobalEffContainer.class);
+            if (contents != null && contents.length > 0) {
+                for (Eff e : contents) {
+                    if (e != null && out.size() < 16) {
+                        int v = (e.getType() == EffType.空白 || e.getValue() == -999) ? 0 : e.getValue();
+                        out.add(makePrimTuple(scope, filterArg, wh, outerCond, 0, 1, v, 0, e, null));
+                    }
+                }
+                return;
+            }
+        }
+
+        Eff singleEff = g.getSingleEffOrNull();
+        if (singleEff != null) {
+            int v = (singleEff.getType() == EffType.空白 || singleEff.getValue() == -999) ? 0 : singleEff.getValue();
+            out.add(makePrimTuple(scope, filterArg, 4, outerCond, 0, 1, v, 0, singleEff, null));
+            return;
+        }
+
+        Spell gs = g.getGlobalSpell();
+        if (gs != null) {
+            out.add(makePrimTuple(2, filterArg, 7, outerCond, 0, 9, gs.getBaseCost(), 0, gs.getDerivedEffects(), null));
+            return;
+        }
+
+        int manaD = g.affectFinalMana(g.affectMaxMana(3)) - 3;
+        if (manaD != 0) {
+            out.add(makePrimTuple(8, filterArg, 2, outerCond, 0, 24, manaD, 0, null, null));
+            return;
+        }
+        int rerollD = g.affectFinalRerolls(g.affectMaxRerolls(2, 1)) - 2;
+        if (rerollD != 0 || g.keepRerolls()) {
+            out.add(makePrimTuple(8, filterArg, 4, outerCond, 0, g.keepRerolls() ? 20 : 25, rerollD != 0 ? rerollD : 1, 0, null, null));
+            return;
+        }
+        int lootQ = g.affectGlobalLootQuality(0);
+        int lootN = g.affectLootQuantity(2) - 2;
+        int lvlChoices = g.affectLevelupChoices(2) - 2;
+        int totLen = g.affectTotalLength(20) - 20;
+        if (lootQ != 0 || lootN != 0 || lvlChoices != 0 || totLen != 0) {
+            int v = lootQ != 0 ? lootQ : (lootN != 0 ? lootN : (lvlChoices != 0 ? lvlChoices : totLen));
+            out.add(makePrimTuple(8, filterArg, 12, outerCond, 0, 28, v, 0, null, null));
+            return;
+        }
+
+        String sn = g.getClass().getSimpleName();
+        int val = extractNumericField(g, fallbackVal);
+        int op = 28;
+        int wh = 2;
+        if (pkg.contains(".spell.") || sn.contains("Spell")) {
+            op = 26;
+            wh = 7;
+        } else if (pkg.contains(".roll.") || sn.contains("Roll") || sn.contains("Lock")) {
+            op = 25;
+            wh = 4;
+        } else if (pkg.contains(".monster.") || sn.contains("Summon") || sn.contains("Monster") || sn.contains("Reinforce")) {
+            op = 27;
+            wh = 3;
+        } else if (pkg.contains(".changeHero.") || pkg.contains(".hero.")) {
+            op = 10;
+            scope = 2;
+        }
+        List<Keyword> rk = g.getReferencedKeywords();
+        Keyword kw0 = (rk != null && !rk.isEmpty()) ? rk.get(0) : null;
+        out.add(makePrimTuple(scope, filterArg, wh, outerCond, 0, op, val, 0, null, kw0));
+    }
+
+    public static void decomposeModifier(Modifier m, List<int[]> out) {
+        if (m == null || out.size() >= 16) return;
+        int fallbackTier = Math.round(m.getModTier());
+        List<Global> globals = m.getGlobals();
+        if (globals != null && !globals.isEmpty()) {
+            int before = out.size();
+            for (Global g : globals) {
+                decomposeGlobal(g, 8, 0, 0, fallbackTier, out, 0);
+            }
+            if (out.size() > before) return;
+        }
+        out.add(makePrimTuple(8, 0, 12, 0, 0, 28, fallbackTier, 0, null, null));
+    }
+
+    private static void appendTupleListJson(StringBuilder sb, List<int[]> tuples, int maxCount) {
         sb.append('[');
-        if (personals != null) {
-            for (int i = 0; i < personals.size(); i++) {
+        if (tuples != null) {
+            int n = Math.min(maxCount, tuples.size());
+            for (int i = 0; i < n; i++) {
                 if (i > 0) sb.append(',');
-                int[] tup = extractPersonalTuple(personals.get(i));
-                sb.append('[').append(tup[0]).append(',').append(tup[1]).append(',').append(tup[2])
-                        .append(',').append(tup[3]).append(',').append(tup[4]).append(']');
+                int[] t = tuples.get(i);
+                sb.append('[');
+                for (int j = 0; j < t.length; j++) {
+                    if (j > 0) sb.append(',');
+                    sb.append(t[j]);
+                }
+                sb.append(']');
             }
         }
         sb.append(']');
+    }
+
+    public static void appendTraitsJson(StringBuilder sb, List<Personal> personals) {
+        List<int[]> tuples = new ArrayList<>();
+        if (personals != null) {
+            for (Personal p : personals) {
+                decomposePersonal(p, 1, 0, 0, 0, 0, tuples, 0);
+                if (tuples.size() >= 12) break;
+            }
+        }
+        appendTupleListJson(sb, tuples, 12);
+    }
+
+    public static void appendModifiersJson(StringBuilder sb, List<Modifier> mods) {
+        List<int[]> tuples = new ArrayList<>();
+        if (mods != null) {
+            for (Modifier m : mods) {
+                decomposeModifier(m, tuples);
+                if (tuples.size() >= 16) break;
+            }
+        }
+        appendTupleListJson(sb, tuples, 16);
+    }
+
+    private static Snapshot simulateFutureFromPresent(Snapshot basePresent, FightLog fl) {
+        Snapshot simFuture = basePresent.copy();
+        try {
+            boolean ranEndTurn = false;
+            if (fl != null && FUTURE_COMMANDS_FIELD != null) {
+                @SuppressWarnings("unchecked")
+                List<Command> fCmds = (List<Command>) FUTURE_COMMANDS_FIELD.get(fl);
+                if (fCmds != null) {
+                    for (int ci = 0; ci < fCmds.size(); ci++) {
+                        Command cmd = fCmds.get(ci);
+                        Ent src = cmd.getSource();
+                        if (src != null) {
+                            EntState srcState = simFuture.getState(src);
+                            if (srcState != null && srcState.skipTurn()) continue;
+                        }
+                        if (cmd instanceof EndTurnCommand) ranEndTurn = true;
+                        cmd.enact(simFuture);
+                    }
+                }
+            }
+            if (!ranEndTurn) {
+                simFuture.endTurn(true);
+            }
+        } catch (Exception ignored) {
+        }
+        return simFuture;
     }
 
     private static int countHeroNonBlankAndPips(EntState hs, int[] outPips) {
@@ -1904,39 +2927,74 @@ public class HeadlessGymServer {
         }
         int bMana = present.getTotalMana();
 
+        FightLog fl = present.getFightLog();
+        List<Hero> fAliveHeroesBefore = future != null ? new ArrayList<>(future.getAliveHeroEntities()) : new ArrayList<>();
+        List<Ent> pAliveEntsBefore = new ArrayList<>(present.getAliveEntities());
+
         Snapshot sim = present.copy();
         List<Ent> hitEnts = null;
+        Command cmd = null;
         if (targetable != null) {
-            Command cmd = Command.create(targetable, target);
+            cmd = Command.create(targetable, target);
+            cmd.preEnact(sim);
+            cmd.lockSave(sim);
             cmd.enact(sim);
             if (cmd instanceof TargetableCommand) {
                 hitEnts = ((TargetableCommand) cmd).getAllTargets();
             }
         }
-        Snapshot simFuture = sim.copy();
-        try {
-            boolean ranEndTurn = false;
-            FightLog fl = present.getFightLog();
-            if (fl != null && FUTURE_COMMANDS_FIELD != null) {
-                @SuppressWarnings("unchecked")
-                List<Command> fCmds = (List<Command>) FUTURE_COMMANDS_FIELD.get(fl);
-                if (fCmds != null) {
-                    for (int ci = 0; ci < fCmds.size(); ci++) {
-                        Command cmd = fCmds.get(ci);
-                        Ent src = cmd.getSource();
-                        if (src != null) {
-                            EntState srcState = simFuture.getState(src);
-                            if (srcState != null && srcState.skipTurn()) continue;
+        sim.somethingChangedAllEntities();
+        Snapshot simFuture = simulateFutureFromPresent(sim, fl);
+
+        // Replicate FightLog.manageOnSaveEffects & manageOnKillEffects (Rescue/Evil/Rampage/Guilt & personal triggers)
+        if (cmd != null) {
+            try {
+                boolean changedSave = false;
+                List<Hero> fAliveHeroesAfter = simFuture.getAliveHeroEntities();
+                if (!fAliveHeroesAfter.equals(fAliveHeroesBefore)) {
+                    Ent cmdSrc = cmd.getSource();
+                    EntState srcState = cmdSrc != null ? sim.getState(cmdSrc) : null;
+                    for (Hero rescued : fAliveHeroesAfter) {
+                        if (!fAliveHeroesBefore.contains(rescued) && (srcState == null || srcState.canSee(rescued))) {
+                            if (srcState != null) {
+                                changedSave |= srcState.onRescue(rescued, cmd);
+                            }
+                            changedSave |= cmd.onRescue(rescued, cmdSrc, sim, present);
                         }
-                        if (cmd instanceof EndTurnCommand) ranEndTurn = true;
-                        cmd.enact(simFuture);
                     }
                 }
+                if (changedSave) {
+                    sim.somethingChangedAllEntities();
+                    simFuture = simulateFutureFromPresent(sim, fl);
+                }
+
+                boolean changedKill = false;
+                List<Ent> pAliveEntsAfter = sim.getAliveEntities();
+                if (!pAliveEntsAfter.equals(pAliveEntsBefore)) {
+                    Ent cmdSrc = cmd.getSource();
+                    EntState srcState = cmdSrc != null ? sim.getState(cmdSrc) : null;
+                    int killedCnt = 0;
+                    for (Ent ent : pAliveEntsBefore) {
+                        if (!pAliveEntsAfter.contains(ent)) {
+                            EntState es = sim.getState(ent);
+                            if (es == null || !es.isFled()) {
+                                killedCnt++;
+                                if (srcState != null) {
+                                    changedKill |= srcState.onKill(cmd, ent);
+                                }
+                            }
+                        }
+                    }
+                    if (killedCnt > 0) {
+                        changedKill |= cmd.onKill(cmdSrc, present, sim);
+                    }
+                }
+                if (changedKill) {
+                    sim.somethingChangedAllEntities();
+                    simFuture = simulateFutureFromPresent(sim, fl);
+                }
+            } catch (Exception ignored) {
             }
-            if (!ranEndTurn) {
-                simFuture.endTurn(true);
-            }
-        } catch (Exception ignored) {
         }
 
         int aSrcHp = bSrcHp, aSrcShd = bSrcShd, aSrcDead = bSrcDead;
@@ -2052,24 +3110,31 @@ public class HeadlessGymServer {
     }
 
     @SuppressWarnings("unchecked")
-    private void collectChoosableDetails(
+    public static void collectChoosableDetailsStatic(
             Choosable c,
             int depth,
+            DungeonContext ctx,
+            boolean isLoss,
             List<HeroType> outHeroTypes,
-            List<Integer> outTraits,
+            List<int[]> outPrimTuples,
             List<Integer> outKws,
-            List<Integer> outMods,
             List<Ability> outAbilities,
             float[] subCounts
     ) {
         if (c == null || depth > 4) return;
+        if (c instanceof ReplaceChoosable) {
+            ReplaceChoosable rc = (ReplaceChoosable) c;
+            collectChoosableDetailsStatic(rc.lose, depth + 1, ctx, true, outHeroTypes, outPrimTuples, outKws, outAbilities, subCounts);
+            collectChoosableDetailsStatic(rc.gain, depth + 1, ctx, false, outHeroTypes, outPrimTuples, outKws, outAbilities, subCounts);
+            return;
+        }
         if (c instanceof AndChoosable && AND_HAVE_ALL_FIELD != null) {
             try {
                 Object val = AND_HAVE_ALL_FIELD.get(c);
                 if (val instanceof List<?>) {
                     for (Object child : (List<?>) val) {
                         if (child instanceof Choosable) {
-                            collectChoosableDetails((Choosable) child, depth + 1, outHeroTypes, outTraits, outKws, outMods, outAbilities, subCounts);
+                            collectChoosableDetailsStatic((Choosable) child, depth + 1, ctx, isLoss, outHeroTypes, outPrimTuples, outKws, outAbilities, subCounts);
                         }
                     }
                     return;
@@ -2082,7 +3147,7 @@ public class HeadlessGymServer {
             List<Choosable> all = ((OrChoosable) c).getAll();
             if (all != null) {
                 for (Choosable child : all) {
-                    collectChoosableDetails(child, depth + 1, outHeroTypes, outTraits, outKws, outMods, outAbilities, subCounts);
+                    collectChoosableDetailsStatic(child, depth + 1, ctx, isLoss, outHeroTypes, outPrimTuples, outKws, outAbilities, subCounts);
                 }
             }
             return;
@@ -2094,40 +3159,50 @@ public class HeadlessGymServer {
             ht = ((LevelupHeroChoosable) c).getHeroType();
         }
         if (ht != null) {
-            subCounts[6] += 1f;
-            outHeroTypes.add(ht);
-            Ability ab = ht.getAbility();
-            if (ab != null) outAbilities.add(ab);
-            try {
-                Hero dummy = ht.makeEnt();
-                EntState fresh = new EntState(dummy, null, ctrl.getContext().getModifierGlobalsIncludingLinked());
-                for (Personal p : fresh.getActivePersonals()) {
-                    outTraits.add(Math.floorMod(p.getClass().getSimpleName().hashCode(), 512));
+            subCounts[6] += isLoss ? -1f : 1f;
+            if (!isLoss) {
+                outHeroTypes.add(ht);
+                Ability ab = ht.getAbility();
+                if (ab != null) outAbilities.add(ab);
+                try {
+                    Hero dummy = ht.makeEnt();
+                    List<Global> modGlobals = ctx != null ? ctx.getModifierGlobalsIncludingLinked() : new ArrayList<>();
+                    EntState fresh = new EntState(dummy, null, modGlobals);
+                    for (Personal p : fresh.getActivePersonals()) {
+                        decomposePersonal(p, 1, 0, 0, 0, 0, outPrimTuples, 0);
+                    }
+                } catch (Exception ignored) {
                 }
-            } catch (Exception ignored) {
             }
             return;
         }
         if (c instanceof Item) {
             Item it = (Item) c;
-            subCounts[0] += 1f;
-            subCounts[1] += Math.max(0, it.getTier());
-            for (Personal p : it.getPersonals()) {
-                outTraits.add(Math.floorMod(p.getClass().getSimpleName().hashCode(), 512));
+            if (isLoss || !it.isPositive()) {
+                subCounts[2] += 1f;
+                subCounts[3] += Math.abs(it.getTier());
+            } else {
+                subCounts[0] += 1f;
+                subCounts[1] += Math.max(0, it.getTier());
             }
-            for (Keyword kw : it.getReferencedKeywords()) {
-                outKws.add(kw.ordinal());
-
+            if (!isLoss) {
+                for (Personal p : it.getPersonals()) {
+                    decomposePersonal(p, 1, 0, 0, 0, 0, outPrimTuples, 0);
+                }
+                for (Keyword kw : it.getReferencedKeywords()) {
+                    outKws.add(kw.ordinal());
+                }
+                Ability ab = it.getAbility();
+                if (ab != null) outAbilities.add(ab);
             }
-            Ability ab = it.getAbility();
-            if (ab != null) outAbilities.add(ab);
             return;
         }
         if (c instanceof Modifier) {
             Modifier m = (Modifier) c;
-            String mName = m.getName() != null ? m.getName() : m.getClass().getSimpleName();
-            outMods.add(Math.floorMod(mName.hashCode(), 512));
-            if (m.isPositive()) {
+            if (!isLoss) {
+                decomposeModifier(m, outPrimTuples);
+            }
+            if (!isLoss && m.isPositive()) {
                 subCounts[4] += 1f;
                 subCounts[5] += Math.max(0f, m.getModTier());
             } else {
@@ -2139,7 +3214,7 @@ public class HeadlessGymServer {
         ChoosableType ct = c.getType();
         if (ct == ChoosableType.Random || ct == ChoosableType.RandomRange) {
             subCounts[7] = 1f;
-            if (c.isPositive()) {
+            if (!isLoss && c.isPositive()) {
                 subCounts[0] += 1f;
                 subCounts[1] += Math.max(0, c.getTier());
             } else {
@@ -2149,7 +3224,7 @@ public class HeadlessGymServer {
         }
     }
 
-    private static int[] extractItemModSideMask(Choosable c) {
+    public static int[] extractItemModSideMask(Choosable c) {
         int[] mask = new int[6];
         if (!(c instanceof Item)) return mask;
         for (Personal p : ((Item) c).getPersonals()) {
@@ -2175,26 +3250,64 @@ public class HeadlessGymServer {
         return mask;
     }
 
-    private void appendOptionDetailJson(StringBuilder sb, Choosable c) {
-        ChoosableType ct = c.getType();
+    private static void appendOptionAbilityFieldJson(StringBuilder sb, Ability ab, Snapshot present) {
+        if (ab != null) {
+            boolean isTactic = ab instanceof Tactic;
+            int cost = 0;
+            if (!isTactic) {
+                if (present != null) {
+                    cost = present.getAbilityCost(ab);
+                } else if (ab instanceof Spell) {
+                    cost = ((Spell) ab).getBaseCost();
+                }
+            }
+            Eff eff = present != null ? ab.getDerivedEffects(present) : ab.getDerivedEffects();
+            sb.append(",\"ab\":{\"cost\":").append(cost)
+                    .append(",\"is_tactic\":").append(isTactic ? 1 : 0)
+                    .append(",\"tactic_costs\":");
+            appendTacticCostVecJson(sb, ab);
+            sb.append(",\"eff\":");
+            appendEffJson(sb, eff);
+            appendAbilityEffExtras(sb, eff);
+            sb.append('}');
+        } else {
+            sb.append(",\"ab\":null");
+        }
+    }
+
+    public static void appendOptionDetailJsonStatic(
+            StringBuilder sb,
+            Choosable c,
+            DungeonContext ctx,
+            Snapshot present,
+            EntState precomputedHeroState,
+            int precomputedHpDelta
+    ) {
+        ChoosableType ct = c != null ? c.getType() : null;
         int ctOrd = ct != null ? ct.ordinal() : -1;
         int isPotion = (c instanceof Item && ((Item) c).isPotion()) ? 1 : 0;
-        float modTier = c.getModTier();
+        float modTier = c != null ? c.getModTier() : 0f;
 
         List<HeroType> heroTypes = new ArrayList<>();
-        List<Integer> traitHashes = new ArrayList<>();
+        List<int[]> primTuples = new ArrayList<>();
         List<Integer> kwOrds = new ArrayList<>();
-        List<Integer> modHashes = new ArrayList<>();
         List<Ability> abilities = new ArrayList<>();
-        float[] subCounts = new float[9];
-        collectChoosableDetails(c, 0, heroTypes, traitHashes, kwOrds, modHashes, abilities, subCounts);
+        float[] subCounts = new float[11];
+        collectChoosableDetailsStatic(c, 0, ctx, false, heroTypes, primTuples, kwOrds, abilities, subCounts);
 
-        int heroMaxHp = 0;
+        int heroMaxHp = precomputedHpDelta;
         List<EntSideState> heroSides = null;
-        if (!heroTypes.isEmpty()) {
+        if (precomputedHeroState != null) {
+            heroSides = precomputedHeroState.getAllSideStates();
+            primTuples.clear();
+            for (Personal p : precomputedHeroState.getActivePersonals()) {
+                decomposePersonal(p, 1, 0, 0, 0, 0, primTuples, 0);
+            }
+        } else if (!heroTypes.isEmpty()) {
             try {
                 Hero dummy = heroTypes.get(0).makeEnt();
-                EntState fresh = new EntState(dummy, null, ctrl.getContext().getModifierGlobalsIncludingLinked());
+                List<Global> modGlobals = ctx != null ? ctx.getModifierGlobalsIncludingLinked() : new ArrayList<>();
+                EntState fresh = new EntState(dummy, null, modGlobals);
                 heroMaxHp = fresh.getMaxHp();
                 heroSides = fresh.getAllSideStates();
             } catch (Exception ignored) {
@@ -2224,24 +3337,13 @@ public class HeadlessGymServer {
         }
         sb.append(']');
 
-        sb.append(",\"traits\":[");
-        for (int i = 0; i < Math.min(12, traitHashes.size()); i++) {
-            if (i > 0) sb.append(',');
-            sb.append(traitHashes.get(i));
-        }
-        sb.append(']');
+        sb.append(",\"traits\":");
+        appendTupleListJson(sb, primTuples, 12);
 
         sb.append(",\"kw\":[");
         for (int i = 0; i < Math.min(8, kwOrds.size()); i++) {
             if (i > 0) sb.append(',');
             sb.append(kwOrds.get(i));
-        }
-        sb.append(']');
-
-        sb.append(",\"mods\":[");
-        for (int i = 0; i < Math.min(8, modHashes.size()); i++) {
-            if (i > 0) sb.append(',');
-            sb.append(modHashes.get(i));
         }
         sb.append(']');
 
@@ -2252,32 +3354,10 @@ public class HeadlessGymServer {
         }
         sb.append(']');
 
-        if (!abilities.isEmpty()) {
-            Ability ab = abilities.get(0);
-            boolean isTactic = ab instanceof Tactic;
-            int cost = 0;
-            if (!isTactic) {
-                if (ctrl.getPresent() != null) {
-                    cost = ctrl.getPresent().getAbilityCost(ab);
-                } else if (ab instanceof Spell) {
-                    cost = ((Spell) ab).getBaseCost();
-                }
-            }
-            Eff eff = ctrl.getPresent() != null ? ab.getDerivedEffects(ctrl.getPresent()) : ab.getDerivedEffects();
-            sb.append(",\"ab\":{\"cost\":").append(cost)
-                    .append(",\"is_tactic\":").append(isTactic ? 1 : 0)
-                    .append(",\"tactic_costs\":");
-            appendTacticCostVecJson(sb, ab);
-            sb.append(",\"eff\":");
-            appendEffJson(sb, eff);
-            appendAbilityEffExtras(sb, eff);
-            sb.append('}');
-        } else {
-            sb.append(",\"ab\":null");
-        }
+        appendOptionAbilityFieldJson(sb, abilities.isEmpty() ? null : abilities.get(0), present);
     }
 
-    private static void appendTacticCostVecJson(StringBuilder sb, Ability ab) {
+    public static void appendTacticCostVecJson(StringBuilder sb, Ability ab) {
         TacticCostType[] allTypes = TacticCostType.values();
         int[] counts = new int[allTypes.length];
         if (ab instanceof Tactic) {
@@ -2321,7 +3401,9 @@ public class HeadlessGymServer {
     // 导出人类可读的实体名称、骰面效果描述、动作文本以及原版游戏 SaveState 粘贴码
     private String buildTraceLabelsJson() {
         String phase = getCurrentPhaseName();
+        DungeonContext ctx = ctrl.getContext();
         Snapshot present = ctrl.getPresent();
+        boolean nonBattle = isNonBattleMacroPhase(phase) || present == null;
         StringBuilder sb = new StringBuilder(4096);
 
         sb.append("{\"phase\":").append(jsonStr(phase));
@@ -2329,16 +3411,17 @@ public class HeadlessGymServer {
         // 1. 英雄名称与当前朝上骰面效果
         sb.append(",\"hero_names\":[");
         List<String> heroSides = new ArrayList<>();
-        if ("EQUIP_PHASE".equals(phase) && ctrl.getContext() != null && ctrl.getContext().getParty() != null) {
-            List<Hero> pHeroes = ctrl.getContext().getParty().getHeroes();
-            for (int i = 0; i < pHeroes.size(); i++) {
-                if (i > 0) sb.append(',');
-                Hero h = pHeroes.get(i);
-                sb.append(jsonStr(h.getName(true)));
-                heroSides.add("");
+        if (nonBattle) {
+            if (ctx != null && ctx.getParty() != null) {
+                List<Hero> pHeroes = ctx.getParty().getHeroes();
+                for (int i = 0; i < pHeroes.size(); i++) {
+                    if (i > 0) sb.append(',');
+                    Hero h = pHeroes.get(i);
+                    sb.append(jsonStr(h.getName(true)));
+                    heroSides.add("");
+                }
             }
-        } else
-        if (present != null) {
+        } else if (present != null) {
             List<EntState> hsList = present.getStates(true, null);
             for (int i = 0; i < hsList.size(); i++) {
                 if (i > 0) sb.append(',');
@@ -2347,7 +3430,7 @@ public class HeadlessGymServer {
                 sb.append(jsonStr(h.getName(true)));
                 int upIdx = h.getDie().getSideIndex();
                 List<EntSideState> sides = hs.getAllSideStates();
-                String desc = (upIdx >= 0 && upIdx < sides.size())
+                String desc = (!hs.isDead() && upIdx >= 0 && upIdx < sides.size())
                         ? sides.get(upIdx).describe()
                         : "未知";
                 heroSides.add(desc);
@@ -2362,15 +3445,16 @@ public class HeadlessGymServer {
         // 2. 怪物名称与当前意图
         sb.append("],\"monster_names\":[");
         List<String> monIntents = new ArrayList<>();
-        if ("EQUIP_PHASE".equals(phase) && ctrl.getContext() != null && ctrl.getContext().getCurrentLevel() != null) {
-            List<MonsterType> nextMons = ctrl.getContext().getCurrentLevel().getMonsterList();
-            for (int i = 0; i < nextMons.size(); i++) {
-                if (i > 0) sb.append(',');
-                sb.append(jsonStr(nextMons.get(i).makeEnt().getName(true)));
-                monIntents.add("下关预览");
+        if (nonBattle) {
+            if (!"PARTY_SELECT".equals(phase) && ctx != null && ctx.getCurrentLevel() != null) {
+                List<MonsterType> nextMons = ctx.getCurrentLevel().getMonsterList();
+                for (int i = 0; i < nextMons.size(); i++) {
+                    if (i > 0) sb.append(',');
+                    sb.append(jsonStr(nextMons.get(i).makeEnt().getName(true)));
+                    monIntents.add("下关预览");
+                }
             }
-        } else
-        if (present != null) {
+        } else if (present != null) {
             List<EntState> msList = present.getStates(false, null);
             for (int i = 0; i < msList.size(); i++) {
                 if (i > 0) sb.append(',');
@@ -2379,9 +3463,9 @@ public class HeadlessGymServer {
                 sb.append(jsonStr(m.getName(true)));
                 int upIdx = m.getDie().getSideIndex();
                 List<EntSideState> sides = ms.getAllSideStates();
-                String desc = (upIdx >= 0 && upIdx < sides.size())
+                String desc = (!ms.isDead() && !ms.isFled() && upIdx >= 0 && upIdx < sides.size())
                         ? sides.get(upIdx).describe()
-                        : "未知";
+                        : "已离场";
                 monIntents.add(desc);
             }
             List<Monster> reinf = present.getReinforcements();
@@ -2399,7 +3483,7 @@ public class HeadlessGymServer {
             sb.append(jsonStr(monIntents.get(i)));
         }
 
-        // 3. 合法动作、队伍选择或战后选项文本
+        // 3. 合法动作、队伍选择或战后/事件选项文本
         sb.append("],\"action_descs\":[");
         if ("EQUIP_PHASE".equals(phase)) {
             if (cachedEquipDescs.isEmpty()) {
@@ -2409,8 +3493,7 @@ public class HeadlessGymServer {
                 if (i > 0) sb.append(',');
                 sb.append(jsonStr(cachedEquipDescs.get(i)));
             }
-        } else
-        if ("PARTY_SELECT".equals(phase)) {
+        } else if ("PARTY_SELECT".equals(phase)) {
             for (int i = 0; i < pendingPartyLayouts.size(); i++) {
                 if (i > 0) sb.append(',');
                 PartyLayoutType pl = pendingPartyLayouts.get(i);
@@ -2432,24 +3515,32 @@ public class HeadlessGymServer {
                 if (i > 0) sb.append(',');
                 sb.append(jsonStr(cachedLegalActions.get(i).toString()));
             }
-        } else if ("PARTY_SELECT".equals(phase)) {
-            for (int i = 0; i < pendingPartyLayouts.size(); i++) {
-                if (i > 0) sb.append(',');
-                sb.append("{\"kind\":4,\"src_type\":3,\"src_idx\":").append(i).append(",\"tgt_type\":0,\"tgt_idx\":-1}");
-            }
-        } else if ("LEVEL_END_HERO".equals(phase) || "LEVEL_END_ITEM".equals(phase)) {
+        } else if ("LEVEL_END_HERO".equals(phase) || "LEVEL_END_ITEM".equals(phase) || "LEVEL_END_EVENT".equals(phase)) {
+            HeadlessBattleController.PendingDecision pd = ctrl.getCurrentDecision();
+            List<Integer> codes = ctrl.getLegalDecisionActionCodes();
             List<Choosable> opts = ctrl.getPendingChoiceOptions();
-            for (int i = 0; i < opts.size(); i++) {
+            for (int i = 0; i < codes.size(); i++) {
                 if (i > 0) sb.append(',');
-                Choosable c = opts.get(i);
-                sb.append(jsonStr(c.getName() + " (T" + c.getTier() + ") - " + c.describe()));
+                int code = codes.get(i);
+                if (code >= 0 && code < opts.size()) {
+                    Choosable c = opts.get(code);
+                    sb.append(jsonStr(c.getName() + " (T" + c.getTier() + ") - " + c.describe()));
+                } else if (code == -20) {
+                    sb.append(jsonStr("确认提交当前选择 (" + (pd != null ? pd.currentChosenTierSum() : 0) + ")"));
+                } else if (code == -10) {
+                    String tag = pd != null ? pd.kind.name() : "EVENT";
+                    sb.append(jsonStr("接受事件 [" + tag + "]"));
+                } else {
+                    String tag = pd != null ? pd.kind.name() : "EVENT";
+                    sb.append(jsonStr("拒绝/跳过 [" + tag + "]"));
+                }
             }
         }
         sb.append(']');
 
         // 3.5 可用技能名称（法术/战术标题，与 abilities 顺序一致）
         sb.append(",\"ability_names\":[");
-        if (present != null && ("ROLLING".equals(phase) || "TARGETING".equals(phase))) {
+        if (!nonBattle && present != null && ("ROLLING".equals(phase) || "TARGETING".equals(phase))) {
             List<TP<Ability, Boolean>> abilities = SpellUtils.getAvailableSpells(present);
             int aIdx = 0;
             for (TP<Ability, Boolean> tp : abilities) {
@@ -2466,9 +3557,9 @@ public class HeadlessGymServer {
         // 4. 原版游戏 SaveState 粘贴导入码（可用于在游戏内 Paste 复现或接管该场面）
         String pasteStr = "";
         try {
-            if (ctrl.getContext() != null && ctrl.getFightLog() != null && !ctrl.hasPendingChoices()) {
+            if (ctx != null && ctrl.getFightLog() != null && !ctrl.hasPendingChoices()) {
                 SaveState ss = new SaveState(
-                        ctrl.getContext(),
+                        ctx,
                         ctrl.getFightLog().serialiseCommands(),
                         ctrl.getFightLog().serialiseSides(),
                         new ArrayList<>()

@@ -68,6 +68,7 @@ import com.tann.dice.gameplay.phase.levelEndPhase.rewardPhase.decisionPhase.misc
 import com.tann.dice.gameplay.phase.levelEndPhase.rewardPhase.decisionPhase.misc.PositionSwapPhase;
 import com.tann.dice.gameplay.phase.levelEndPhase.rewardPhase.decisionPhase.trade.TradePhase;
 import com.tann.dice.gameplay.progress.MasterStats;
+import com.tann.dice.gameplay.save.SaveState;
 import com.tann.dice.gameplay.save.settings.Settings;
 import com.tann.dice.gameplay.save.settings.option.OptionLib;
 import com.tann.dice.gameplay.trigger.global.heroLevelupAffect.HeroGenType;
@@ -778,19 +779,119 @@ public class HeadlessBattleController {
         return true;
     }
 
-    public void endPlayerTurn() {
+    /**
+     * Resolve the queued enemy commands and reset the snapshot for the next turn
+     * WITHOUT rolling next-turn dice. Returns true when the caller should call
+     * {@link #beginTurn()} to start the next turn.
+     */
+    public boolean resolveEnemyTurnAndReset() {
         fl.enemyTurn();
         fl.instantCatchup();
         if (isBattleOver()) {
             ctx.getStatsManager().endOfFight(fl.makeSnapshot(), isVictory());
-        } else {
-            fl.resetTurn(true);
-            fl.instantCatchup();
-            if (isBattleOver()) {
-                ctx.getStatsManager().endOfFight(fl.makeSnapshot(), isVictory());
-            } else {
-                beginTurn();
+            return false;
+        }
+        fl.resetTurn(true);
+        fl.instantCatchup();
+        if (isBattleOver()) {
+            ctx.getStatsManager().endOfFight(fl.makeSnapshot(), isVictory());
+            return false;
+        }
+        return true;
+    }
+
+    public void endPlayerTurn() {
+        if (resolveEnemyTurnAndReset()) {
+            beginTurn();
+        }
+    }
+
+    /** Serializable mid-battle controller state used for deterministic turn simulation. */
+    public static class StateSnapshot {
+        public final String saveStr;
+        public final int rerollsRemaining;
+        public final boolean runEnded;
+        public final boolean runVictory;
+        public final List<Integer> usedHeroIndices;
+        public final List<String> lastCantripEvents;
+
+        public StateSnapshot(
+                String saveStr,
+                int rerollsRemaining,
+                boolean runEnded,
+                boolean runVictory,
+                List<Integer> usedHeroIndices,
+                List<String> lastCantripEvents
+        ) {
+            this.saveStr = saveStr;
+            this.rerollsRemaining = rerollsRemaining;
+            this.runEnded = runEnded;
+            this.runVictory = runVictory;
+            this.usedHeroIndices = usedHeroIndices;
+            this.lastCantripEvents = lastCantripEvents;
+        }
+    }
+
+    public StateSnapshot snapshotState() {
+        String saveStr = "";
+        try {
+            SaveState ss = new SaveState(
+                    ctx,
+                    fl.serialiseCommands(),
+                    fl.serialiseSides(),
+                    new ArrayList<>()
+            );
+            saveStr = ss.getSaveString();
+        } catch (Exception e) {
+            throw new RuntimeException("snapshotState failed", e);
+        }
+        List<Integer> usedIdx = new ArrayList<>();
+        if (ctx != null && ctx.getParty() != null) {
+            List<Hero> heroes = ctx.getParty().getHeroes();
+            for (Hero h : usedHeroesThisTurn) {
+                int idx = heroes.indexOf(h);
+                if (idx >= 0) usedIdx.add(idx);
             }
+        }
+        return new StateSnapshot(
+                saveStr,
+                rerollsRemaining,
+                runEnded,
+                runVictory,
+                usedIdx,
+                new ArrayList<>(lastCantripEvents)
+        );
+    }
+
+    public void restoreState(StateSnapshot snap) {
+        if (snap == null || snap.saveStr == null || snap.saveStr.isEmpty()) {
+            throw new IllegalArgumentException("empty state snapshot");
+        }
+        SaveState ss = SaveState.loadRawString(snap.saveStr);
+        if (ss == null || ss.dungeonContext == null) {
+            throw new IllegalStateException("failed to restore snapshot context");
+        }
+        DungeonContext newCtx = ss.dungeonContext;
+        FightLog newFl = ss.makeFightLog();
+        newFl.instantCatchup();
+        this.ctx = newCtx;
+        this.fl = newFl;
+        this.rerollsRemaining = snap.rerollsRemaining;
+        this.runEnded = snap.runEnded;
+        this.runVictory = snap.runVictory;
+        this.pendingDecisions.clear();
+        this.usedHeroesThisTurn.clear();
+        if (newCtx != null && newCtx.getParty() != null && snap.usedHeroIndices != null) {
+            List<Hero> heroes = newCtx.getParty().getHeroes();
+            for (int idx : snap.usedHeroIndices) {
+                if (idx >= 0 && idx < heroes.size()) {
+                    this.usedHeroesThisTurn.add(heroes.get(idx));
+                }
+            }
+        }
+        this.lastCantripEvents.clear();
+        if (snap.lastCantripEvents != null) {
+            this.lastCantripEvents.addAll(snap.lastCantripEvents);
         }
     }
 

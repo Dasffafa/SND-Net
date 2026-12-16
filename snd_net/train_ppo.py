@@ -32,7 +32,7 @@ from snd_net.eval_replay import (
     save_recorded_trace,
     evaluate_fixed_seeds,
 )
-from snd_net.model import ModelConfig, SNDEntityTransformer, load_checkpoint_model
+from snd_net.model import ModelConfig, SNDEntityTransformer, load_checkpoint_model, set_turn_script_prior
 from snd_net.tokenizer import EncodedObs, PHASE_TO_ID, collate_obs, encode_obs
 
 
@@ -278,6 +278,15 @@ def run_training(args: argparse.Namespace) -> None:
         model = SNDEntityTransformer(cfg).to(device)
         optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, eps=1e-5, weight_decay=1e-4)
 
+    script_coeffs_raw = str(getattr(args, "turn_script_coeffs", "") or "").replace(" ", "")
+    if script_coeffs_raw:
+        coeffs = [float(x) for x in script_coeffs_raw.split(",") if x]
+        set_turn_script_prior(model, coeffs, freeze=bool(getattr(args, "freeze_turn_script", False)))
+        print(
+            f"[SND-Net] Turn script prior initialized: coeffs={coeffs} "
+            f"freeze={bool(getattr(args, 'freeze_turn_script', False))}"
+        )
+
     if args.save_dir:
         Path(args.save_dir).mkdir(parents=True, exist_ok=True)
 
@@ -376,6 +385,8 @@ def run_training(args: argparse.Namespace) -> None:
         record_updated = False
         t0 = time.time()
         per_env_records: list[list[StepRecord]] = [[] for _ in range(n_envs)]
+        turn_pending: list[list[dict]] = [[] for _ in range(n_envs)]
+        turn_leaf_samples: list[tuple[EncodedObs, float]] = []
         completed_ep_rets: list[float] = []
         fresh_completed = 0
         snapshot_completed = 0
@@ -587,6 +598,19 @@ def run_training(args: argparse.Namespace) -> None:
                 )
                 per_env_records[e_i].append(rec)
 
+                # Turn-end leaf states: value target is realized battle return-to-go.
+                if info.get("turn_ended"):
+                    try:
+                        leaf_obs_raw = envs[e_i].get_last_turn_end_obs()
+                    except Exception:
+                        leaf_obs_raw = None
+                    if leaf_obs_raw is not None:
+                        turn_pending[e_i].append({
+                            "obs": encode_obs(leaf_obs_raw),
+                            "start_idx": len(per_env_records[e_i]),
+                            "battle_id": battle_ids[e_i],
+                        })
+
                 # 若战斗刚刚结束，把真实非永死阵亡率回填到本场战斗所有步
                 if info.get("battle_ended"):
                     npd = float(info.get("non_perma_death_rate", 0.0))
@@ -596,6 +620,20 @@ def run_training(args: argparse.Namespace) -> None:
                             break
                         prev_r.has_battle_target = True
                         prev_r.target_npd = npd
+                    # Backfill turn-leaf values from the recorded rewards after each leaf.
+                    recs_e = per_env_records[e_i]
+                    remaining = []
+                    for pend in turn_pending[e_i]:
+                        if int(pend["battle_id"]) != b_id:
+                            continue
+                        start_idx = int(pend["start_idx"])
+                        target = 0.0
+                        disc = 1.0
+                        for k in range(start_idx, len(recs_e)):
+                            target += disc * float(recs_e[k].reward)
+                            disc *= float(args.gamma)
+                        turn_leaf_samples.append((pend["obs"], float(target)))
+                    turn_pending[e_i] = remaining
                     battle_ids[e_i] += 1
 
                 # 若整局结束，把真实胜负和剩余关卡数回填到本局所有步
@@ -760,6 +798,8 @@ def run_training(args: argparse.Namespace) -> None:
         total_micro_ent = 0.0
         total_macro_kl = 0.0
         total_micro_kl = 0.0
+        total_turn_v_loss = 0.0
+        n_turn_v_mb = 0
         n_macro_samples = 0
         n_micro_samples = 0
         n_mb = 0
@@ -884,6 +924,23 @@ def run_training(args: argparse.Namespace) -> None:
                     n_micro_samples += int(micro_mask.sum().item())
                 n_mb += 1
 
+            # Turn-end state value regression (separate from in-turn GAE value head).
+            if turn_leaf_samples and float(getattr(args, "turn_value_coef", 0.0)) > 0.0:
+                perm = np.random.permutation(len(turn_leaf_samples))
+                for start in range(0, len(perm), args.minibatch):
+                    chunk = [turn_leaf_samples[int(i)] for i in perm[start : start + args.minibatch]]
+                    tb = collate_obs([c[0] for c in chunk], device)
+                    tt = torch.tensor([c[1] for c in chunk], dtype=torch.float32, device=device)
+                    tout = model(tb)
+                    tv_loss = F.mse_loss(tout["turn_value"], tt)
+                    loss = float(getattr(args, "turn_value_coef", 0.5)) * tv_loss
+                    optimizer.zero_grad()
+                    loss.backward()
+                    nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                    optimizer.step()
+                    total_turn_v_loss += float(tv_loss.item())
+                    n_turn_v_mb += 1
+
         dt = time.time() - t0
         sps = N / max(1e-6, dt)
         ret_str = f"{np.mean(completed_ep_rets):+.3f}" if completed_ep_rets else "  n/a "
@@ -929,6 +986,7 @@ def run_training(args: argparse.Namespace) -> None:
                 out_path=replay_path,
                 header_title=f"SND-Net 周期评估复盘 ({tag}, max_lvl={max_level_seen})",
                 quiet=True,
+                turn_plan=getattr(args, "turn_plan_eval", False),
             )
             print(f"  -> [Replay saved] {replay_path}")
 
@@ -959,6 +1017,8 @@ def run_training(args: argparse.Namespace) -> None:
                 "micro_approx_kl": round(total_micro_kl / max(1, n_micro_samples), 6),
                 "macro_adv_mean": round(float(adv[is_macro_all].mean()), 6) if is_macro_all.any() else None,
                 "micro_adv_mean": round(float(adv[~is_macro_all].mean()), 6) if (~is_macro_all).any() else None,
+                "turn_v_loss": round(total_turn_v_loss / max(1, n_turn_v_mb), 6) if n_turn_v_mb else None,
+                "turn_leaves": len(turn_leaf_samples),
                 "ret": round(float(np.mean(completed_ep_rets)), 6) if completed_ep_rets else None,
                 "alpha": round(float(model.item_prior_alpha.item()), 6),
                 "wins": ep_wins,
@@ -1000,6 +1060,15 @@ def main() -> None:
     p.add_argument("--clip", type=float, default=0.2)
     p.add_argument("--ent-coef", type=float, default=0.01)
     p.add_argument("--macro-ent-coef", type=float, default=0.03, help="战外选人/选装/配装步的独立熵系数")
+    p.add_argument("--turn-value-coef", type=float, default=0.5, help="回合末状态价值头 MSE 损失权重（0 关闭）")
+    p.add_argument(
+        "--turn-script-coeffs",
+        type=str,
+        default="",
+        help="turn_value 线性脚本先验系数：4个数 x,y,z,a（默认附带 hero_alive=0.15、护盾=0.02、毒=-0.02、留存魔力=1.5*y）；或9个原始特征权重 [hero_hp,hero_die,monster_hp,monster_die,hero_alive,monster_alive,shields,poison,mana/5]",
+    )
+    p.add_argument("--freeze-turn-script", action="store_true", help="冻结线性脚本先验权重，只训练深网残差")
+    p.add_argument("--turn-plan-eval", action="store_true", help="评估/复盘 TARGETING 时使用确定性回合末模拟 + turn_value 选择动作")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--cpu", action="store_true")
     p.add_argument("--run-name", type=str, default="", help="训练批次名称（自动在 H:\\SND-Net-Data\\{checkpoints,replays,logs}\\<run-name> 下建子目录）")
@@ -1089,13 +1158,15 @@ def main() -> None:
         if args.eval_mode == "all":
             report = {
                 m: evaluate_fixed_seeds(
-                    model, device, args.difficulty, seeds, curriculum_start_level=args.eval_level, mode=m, eval_rng_seed=args.seed
+                    model, device, args.difficulty, seeds, curriculum_start_level=args.eval_level,
+                    mode=m, eval_rng_seed=args.seed, turn_plan=getattr(args, "turn_plan_eval", False)
                 )
                 for m in ("greedy", "stochastic", "random")
             }
         else:
             report = evaluate_fixed_seeds(
-                model, device, args.difficulty, seeds, curriculum_start_level=args.eval_level, mode=args.eval_mode, eval_rng_seed=args.seed
+                model, device, args.difficulty, seeds, curriculum_start_level=args.eval_level,
+                mode=args.eval_mode, eval_rng_seed=args.seed, turn_plan=getattr(args, "turn_plan_eval", False)
             )
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return

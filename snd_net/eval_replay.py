@@ -15,6 +15,7 @@ import torch.nn.functional as F
 from snd_net.env import SNDGymEnv, default_data_dir
 from snd_net.model import ModelConfig, SNDEntityTransformer, load_checkpoint_model
 from snd_net.tokenizer import PHASE_TO_ID, collate_obs, encode_obs
+from snd_net.turn_plan import plan_turn_action
 
 
 def clean_tag(s: str) -> str:
@@ -168,6 +169,7 @@ def evaluate_fixed_seeds(
     curriculum_start_level: int = 0,
     mode: str = "greedy",
     eval_rng_seed: int = 0,
+    turn_plan: bool = False,
 ) -> dict[str, Any]:
     """Evaluate greedy, stochastic, or random policy on independent runs with fixed seeds."""
     if mode not in ("greedy", "stochastic", "random"):
@@ -225,7 +227,22 @@ def evaluate_fixed_seeds(
                                 stop = int(stop_prob.item() >= 0.5)
                             obs, _reward, done, info = env.step_rolling(lock, stop)
                         else:
-                            if mode == "stochastic":
+                            if turn_plan and obs.get("phase") == "TARGETING":
+                                planned, _leaves, _scores = plan_turn_action(
+                                    env,
+                                    model,
+                                    device,
+                                    stochastic=(mode == "stochastic"),
+                                    rng=rng,
+                                )
+                                if planned is not None:
+                                    action = int(planned)
+                                elif mode == "stochastic":
+                                    probs = torch.softmax(out["act_logits"][0], dim=-1)
+                                    action = int(torch.multinomial(probs, num_samples=1, generator=torch_gen).item())
+                                else:
+                                    action = int(out["act_logits"][0].argmax().item())
+                            elif mode == "stochastic":
                                 probs = torch.softmax(out["act_logits"][0], dim=-1)
                                 action = int(torch.multinomial(probs, num_samples=1, generator=torch_gen).item())
                             else:
@@ -279,6 +296,7 @@ def generate_replay_from_model(
     out_path: str | Path | None = None,
     header_title: str = "SND-Net 人类可读对局复盘",
     quiet: bool = False,
+    turn_plan: bool = False,
 ) -> Path | None:
     was_training = model.training
     model.eval()
@@ -400,6 +418,12 @@ def generate_replay_from_model(
                 probs = F.softmax(out["act_logits"][0], dim=-1).cpu().numpy()
                 act_descs = labels.get("action_descs", [])
                 act_idx = int(torch.distributions.Categorical(probs=torch.from_numpy(probs)).sample().item()) if stochastic else int(probs.argmax())
+                if turn_plan and phase == "TARGETING":
+                    planned, _leaves, _scores = plan_turn_action(env, model, device, stochastic=stochastic)
+                    if planned is not None:
+                        act_idx = int(planned)
+                        probs = np.zeros_like(probs)
+                        probs[act_idx] = 1.0
 
                 if phase in OPTION_PHASES:
                     short_phase = {
@@ -642,6 +666,7 @@ def run_replay(args: argparse.Namespace) -> None:
         out_path=args.out,
         header_title=f"SND-Net 人类可读对局复盘 (Seed={args.seed}, Preset={args.preset}, Ckpt={args.ckpt or '随机权重'})",
         quiet=False,
+        turn_plan=args.turn_plan,
     )
 
 
@@ -654,6 +679,7 @@ def main() -> None:
     p.add_argument("--seed", type=int, default=1001)
     p.add_argument("--max-steps", type=int, default=300)
     p.add_argument("--stochastic", action="store_true")
+    p.add_argument("--turn-plan", action="store_true", help="TARGETING 用确定性回合末模拟 + turn_value 评估选动作")
     p.add_argument("--cpu", action="store_true")
     p.add_argument("--allow-partial-load", action="store_true")
     p.add_argument("--out", type=str, default=str(data_root / "replays" / "replay_latest.md"))

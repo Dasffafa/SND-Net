@@ -17,6 +17,7 @@ Design highlights:
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -81,6 +82,7 @@ class EncodedObs:
     """Single-step compact type-segmented observation ready for dynamic batch collation."""
 
     phase_id: int
+    is_turn_end: bool
     tok_type: np.ndarray              # [T] int64
     tok_mask: np.ndarray              # [T] bool (dead unreferenced monsters masked False)
 
@@ -198,6 +200,9 @@ class EncodedObs:
     opt_ab_cost: np.ndarray           # [N_O] float32
     opt_ab_tactic_costs: np.ndarray   # [N_O, 1 + NUM_TACTIC_COST_TYPES] float32
 
+    # Hand-crafted scripted-prior features for turn-level value [9]
+    turn_script_features: np.ndarray  # [9] float32
+
     # Legal actions [A, ...]
     act_kind: np.ndarray              # [A] int64
     act_src_tok: np.ndarray           # [A] int64
@@ -307,6 +312,7 @@ def encode_obs(obs: dict[str, Any]) -> EncodedObs:
         raise ValueError(f"Unknown phase {phase_name!r}; expected one of {PHASES}")
     phase_id = PHASE_TO_ID[phase_name]
     in_battle = phase_id in (0, 1)
+    is_turn_end = bool(int(obs.get("is_turn_end", 0) or 0))
 
     heroes = obs.get("heroes") or []
     monsters = obs.get("monsters") or []
@@ -530,7 +536,7 @@ def encode_obs(obs: dict[str, Any]) -> EncodedObs:
         mon_size[i] = max(0, int(m.get("size", 0)) + 1)
         mon_slot[i] = max(1, min(MAX_SLOTS, slot + 1))
 
-        if not dead:
+        if not dead and not is_turn_end:
             mt, mv, mfr, mtgt = _fill_eff(m.get("up_eff"), mon_up_kw[i], mon_up_kw_mask[i])
             mon_up_t[i] = mt
             mon_up_v[i] = mv
@@ -757,7 +763,8 @@ def encode_obs(obs: dict[str, Any]) -> EncodedObs:
             act_src_tok[i] = a_offset + si
         elif st == 3 and 0 <= si < n_o:
             act_src_tok[i] = o_offset + si
-            act_prior[i] = float(np.clip(float(options[si].get("prior", 0.0)), -2.5, 2.5))
+            prior_v = float(options[si].get("prior", 0.0))
+            act_prior[i] = float(np.clip(prior_v, -2.5, 2.5)) if math.isfinite(prior_v) else 0.0
         else:
             act_src_tok[i] = 0
 
@@ -786,8 +793,55 @@ def encode_obs(obs: dict[str, Any]) -> EncodedObs:
             for p_i in range(min(NUM_ACT_PREVIEW, len(prev))):
                 act_preview[i, p_i] = norm_lin(float(prev[p_i]), _PREVIEW_SCALES[p_i], -30.0, 30.0)
 
+    # Scripted value features: raw-state linear terms for turn_value prior.
+    hero_hp_total = 0.0
+    hero_die_mean_sum = 0.0
+    hero_alive = 0.0
+    hero_shields_total = 0.0
+    hero_poison_total = 0.0
+    for h in heroes:
+        if int(h.get("dead", 0) or 0) != 0:
+            continue
+        hero_alive += 1.0
+        hero_hp_total += max(0.0, float(h.get("hp", 0) or 0))
+        hero_shields_total += max(0.0, float(h.get("shields", 0) or 0))
+        hero_poison_total += max(0.0, float(h.get("poison", 0) or 0))
+        hsides = h.get("sides") or []
+        if hsides:
+            hero_die_mean_sum += float(np.mean([float(s.get("val", 0.0) or 0.0) for s in hsides]))
+    mon_hp_total = 0.0
+    mon_die_mean_sum = 0.0
+    mon_alive = 0.0
+    for m in monsters:
+        if int(m.get("dead", 0) or 0) != 0 or int(m.get("is_reinforcement", 0) or 0) != 0:
+            continue
+        mon_alive += 1.0
+        mon_hp_total += max(0.0, float(m.get("hp", 0) or 0))
+        msides = m.get("sides") or []
+        if msides:
+            mon_die_mean_sum += float(np.mean([float(s.get("val", 0.0) or 0.0) for s in msides]))
+    # Mana is clipped to max_mana at end of turn; value stored mana up to the cap only.
+    mana_now = max(0.0, float(obs.get("mana", 0) or 0))
+    mana_cap = max(1.0, float(obs.get("max_mana", 3) or 3))
+    retained_mana = min(mana_now, mana_cap)
+    turn_script_features = np.array(
+        [
+            hero_hp_total,
+            hero_die_mean_sum,
+            mon_hp_total,
+            mon_die_mean_sum,
+            hero_alive,
+            mon_alive,
+            hero_shields_total,
+            hero_poison_total,
+            retained_mana / 5.0,
+        ],
+        dtype=np.float32,
+    )
+
     return EncodedObs(
         phase_id=phase_id,
+        is_turn_end=is_turn_end,
         tok_type=tok_type,
         tok_mask=tok_mask,
         global_vec=global_vec,
@@ -903,6 +957,7 @@ def encode_obs(obs: dict[str, Any]) -> EncodedObs:
         act_prior=act_prior,
         act_preview=act_preview,
         act_mask=act_mask,
+        turn_script_features=turn_script_features,
     )
 
 
@@ -959,6 +1014,10 @@ def collate_obs(batch: list[EncodedObs], device: torch.device) -> dict[str, torc
 
     return {
         "phase_id": torch.tensor([o.phase_id for o in batch], dtype=torch.long, device=device),
+        "is_turn_end": torch.tensor([o.is_turn_end for o in batch], dtype=torch.bool, device=device),
+        "turn_script_features": torch.from_numpy(
+            np.stack([o.turn_script_features for o in batch])
+        ).to(device),
         "tok_type": pad_ragged([o.tok_type for o in batch], (max_T,), np.int64),
         "tok_mask": pad_ragged([o.tok_mask for o in batch], (max_T,), bool),
         "global_vec": torch.from_numpy(np.stack([o.global_vec for o in batch])).to(device),

@@ -139,6 +139,7 @@ public class HeadlessGymServer {
     private final List<String> cachedEquipDescs = new ArrayList<>();
     private String preBattleSnapshot = "";
     private int preBattleSnapshotLevel = -1;
+    private String lastTurnEndObsJson = "";
 
     // 专家评级先验词典与可调低权重系数（可通过环境变量 SND_EXPERT_PRIOR_WEIGHT 调整）
     private final Map<String, Float> expertHeroPriors = new HashMap<>();
@@ -267,6 +268,10 @@ public class HeadlessGymServer {
                 return buildTraceLabelsJson();
             case "game_rules":
                 return buildGameRulesJson();
+            case "turn_end_obs":
+                return lastTurnEndObsJson.isEmpty() ? "{\"obs\":null}" : "{\"obs\":" + lastTurnEndObsJson + "}";
+            case "simulate_turn":
+                return simulateTurn(jsonLine);
             case "quit":
                 return "{\"ok\":true}";
             default:
@@ -413,6 +418,7 @@ public class HeadlessGymServer {
         currentBattleLevel = 0;
         preBattleSnapshot = "";
         preBattleSnapshotLevel = -1;
+        lastTurnEndObsJson = "";
         inEquipPhase = false;
         equipHeroIdx = 0;
         equipBagSnapshot.clear();
@@ -456,6 +462,7 @@ public class HeadlessGymServer {
         currentBattleLevel = 0;
         preBattleSnapshot = snapStr;
         preBattleSnapshotLevel = ss.dungeonContext.getCurrentLevelNumber();
+        lastTurnEndObsJson = "";
         inEquipPhase = false;
         equipHeroIdx = 0;
         equipBagSnapshot.clear();
@@ -612,7 +619,18 @@ public class HeadlessGymServer {
 
         int prevTurn = ctrl.getPresent().getTurn();
         boolean turnEnded = (action.kind == HeadlessBattleController.LegalAction.Kind.END_TURN);
-        ctrl.stepAction(action);
+        boolean turnEndedWithNextTurn = false;
+        if (turnEnded) {
+            lastTurnEndObsJson = "";
+            turnEndedWithNextTurn = ctrl.resolveEnemyTurnAndReset();
+            if (turnEndedWithNextTurn) {
+                // Leaf state: after enemy actions & resetTurn, before next-turn dice rolls.
+                lastTurnEndObsJson = buildObsJson(false, "TARGETING", true, false);
+                ctrl.beginTurn();
+            }
+        } else {
+            ctrl.stepAction(action);
+        }
 
         // Compute dense + event + hp potential rewards from state diff
         Snapshot present = ctrl.getPresent();
@@ -686,6 +704,7 @@ public class HeadlessGymServer {
         float nonPermaDeathRate = nonPermaTotal > 0 ? (float) nonPermaDeaths / nonPermaTotal : 0f;
         String info = "{\"victory\":" + runVictory
                 + ",\"battle_ended\":" + battleJustEnded
+                + ",\"turn_ended\":" + turnEndedWithNextTurn
                 + ",\"non_perma_death_rate\":" + nonPermaDeathRate
                 + ",\"level\":" + ctrl.getContext().getCurrentLevelNumber()
                 + ((done && !runVictory && !preBattleSnapshot.isEmpty())
@@ -1174,7 +1193,11 @@ public class HeadlessGymServer {
 
     // 将当前完整场面（全局、英雄、怪物、法术、选项、合法动作）序列化为 JSON 观测
     private String buildObsJson() {
-        String phase = getCurrentPhaseName();
+        return buildObsJson(true, null, false, false);
+    }
+
+    private String buildObsJson(boolean includeActions, String forcedPhase, boolean isTurnEnd, boolean unusedFlag) {
+        String phase = forcedPhase != null ? forcedPhase : getCurrentPhaseName();
         DungeonContext ctx = ctrl.getContext();
         Snapshot present = ctrl.getPresent();
         Snapshot future = ctrl.getFuture();
@@ -1182,6 +1205,7 @@ public class HeadlessGymServer {
 
         StringBuilder sb = new StringBuilder(6144);
         sb.append("{\"phase\":\"").append(phase).append('"');
+        sb.append(",\"is_turn_end\":").append(isTurnEnd ? 1 : 0);
         sb.append(",\"level\":").append(ctx != null ? ctx.getCurrentLevelNumber() : 0);
         sb.append(",\"total_levels\":").append(ctx != null ? ctx.getTotalLength() : 20);
         sb.append(",\"is_boss\":").append(ctx != null && ctx.isBossFight() ? 1 : 0);
@@ -1281,7 +1305,7 @@ public class HeadlessGymServer {
                 heroEnts.add(h);
                 EntState fhs = future != null ? future.getState(h) : null;
                 int openSlots = Math.max(0, h.getNumberItemSlots() - h.getItems().size());
-                appendHeroJson(sb, h, hs, fhs, ctrl.isHeroUsedThisTurn(h), false, openSlots, i, hStates.size(), false);
+                appendHeroJson(sb, h, hs, fhs, (!isTurnEnd && ctrl.isHeroUsedThisTurn(h)), false, openSlots, i, hStates.size(), false);
             }
         }
         sb.append(']');
@@ -1452,8 +1476,9 @@ public class HeadlessGymServer {
         sb.append(']');
 
         // Legal actions
-        cachedLegalActions.clear();
         sb.append(",\"actions\":[");
+        if (includeActions) {
+        cachedLegalActions.clear();
         if ("EQUIP_PHASE".equals(phase)) {
             if (cachedEquipActions.isEmpty()) {
                 rebuildEquipActions();
@@ -1521,10 +1546,205 @@ public class HeadlessGymServer {
                 sb.append("{\"kind\":3,\"src_type\":3,\"src_idx\":").append(i).append(",\"tgt_type\":0,\"tgt_idx\":-1}");
             }
         }
+        }
         sb.append(']');
 
         sb.append('}');
         return sb.toString();
+    }
+
+    private static int[] extractIntArray(String json, String key) {
+        if (json == null || key == null) return null;
+        int keyPos = json.indexOf("\"" + key + "\"");
+        if (keyPos < 0) return null;
+        int lb = json.indexOf('[', keyPos);
+        if (lb < 0) return null;
+        int rb = json.indexOf(']', lb);
+        if (rb < 0) return null;
+        String body = json.substring(lb + 1, rb).trim();
+        if (body.isEmpty()) return new int[0];
+        String[] parts = body.split(",");
+        int[] out = new int[parts.length];
+        int n = 0;
+        for (String p : parts) {
+            try {
+                out[n++] = Integer.parseInt(p.trim());
+            } catch (Exception ignored) {
+            }
+        }
+        return java.util.Arrays.copyOf(out, n);
+    }
+
+    private static int[] parsePreviewValues(String previewJson) {
+        int[] out = new int[16];
+        if (previewJson == null) return out;
+        int lb = previewJson.indexOf('[');
+        if (lb < 0) return out;
+        int rb = previewJson.indexOf(']', lb);
+        if (rb < 0) return out;
+        String[] parts = previewJson.substring(lb + 1, rb).split(",");
+        for (int i = 0; i < Math.min(16, parts.length); i++) {
+            try {
+                out[i] = Integer.parseInt(parts[i].trim());
+            } catch (Exception ignored) {
+            }
+        }
+        return out;
+    }
+
+    private static int heuristicActionScore(int[] v) {
+        // Preview layout:
+        // [selfHpD, selfShdD, selfDies, allyHpD, allyShdD, allyDies, allyRevived,
+        //  sidesRestored, restoredPips, enemyHpD, enemyKills, incomingD,
+        //  futureDeadD, manaD, srcPipD, srcBlanked]
+        int saved = Math.max(0, -v[12]);
+        int deaths = Math.max(0, v[5]) + Math.max(0, v[2]);
+        int revived = Math.max(0, v[6]);
+        int kills = Math.max(0, v[10]);
+        int damage = Math.max(0, -v[9]);
+        int blocked = Math.max(0, -v[11]);
+        int healed = Math.max(0, v[3]) + Math.max(0, v[0]);
+        int manaGain = Math.max(0, v[13]);
+        int manaSpent = Math.max(0, -v[13]);
+        int restored = Math.max(0, v[7]) + Math.max(0, v[8]);
+        // Safety first, then threat removal (kill > stun/control > raw damage), then
+        // effective protection, then utility. END_TURN is represented by score 0.
+        float score = saved * 1000f
+                - deaths * 800f
+                + revived * 200f
+                + kills * 80f
+                + damage * 4f
+                + blocked * 3f
+                + healed * 2.5f
+                + manaGain * 1.2f
+                - manaSpent * 0.15f
+                + restored * 1.5f;
+        return Math.round(score * 10f);
+    }
+
+    private int pickHeuristicAction(HeadlessBattleController sim, List<HeadlessBattleController.LegalAction> actions) {
+        if (actions == null || actions.isEmpty()) return -1;
+        Snapshot present = sim.getPresent();
+        Snapshot future = sim.getFuture();
+        List<Ent> heroEnts = new ArrayList<>();
+        List<Ent> monsterEnts = new ArrayList<>();
+        if (present != null) {
+            for (EntState hs : present.getStates(true, null)) heroEnts.add(hs.getEnt());
+            for (EntState ms : present.getStates(false, null)) monsterEnts.add(ms.getEnt());
+        }
+        int bestIdx = actions.size() - 1; // END_TURN is expected last
+        int bestScore = 0;
+        for (int i = 0; i < actions.size(); i++) {
+            HeadlessBattleController.LegalAction la = actions.get(i);
+            if (la.kind == HeadlessBattleController.LegalAction.Kind.END_TURN) continue;
+            StringBuilder pv = new StringBuilder(128);
+            try {
+                int kindCode = la.kind == HeadlessBattleController.LegalAction.Kind.USE_DIE ? 0 : 1;
+                appendActionPreviewJson(pv, present, future, kindCode, la.targetable, la.target, heroEnts, monsterEnts);
+            } catch (Throwable ignored) {
+                continue;
+            }
+            int[] vals = parsePreviewValues(pv.toString());
+            int score = heuristicActionScore(vals);
+            if (score > bestScore) {
+                bestScore = score;
+                bestIdx = i;
+            }
+        }
+        return bestIdx;
+    }
+
+    private String simulateTurn(String jsonLine) {
+        try {
+            if (ctrl == null || !"TARGETING".equals(getCurrentPhaseName())) {
+                return "{\"ok\":false,\"leaves\":[]}";
+            }
+            HeadlessBattleController.StateSnapshot base = ctrl.snapshotState();
+            List<HeadlessBattleController.LegalAction> rootActions = ctrl.getLegalActions();
+            List<Integer> candidates = new ArrayList<>();
+            int[] requested = extractIntArray(jsonLine, "candidate_indices");
+            if (requested != null && requested.length > 0) {
+                for (int idx : requested) {
+                    if (idx >= 0 && idx < rootActions.size()) candidates.add(idx);
+                }
+            }
+            if (candidates.isEmpty()) {
+                for (int i = 0; i < rootActions.size(); i++) candidates.add(i);
+            }
+            int maxCandidates = Math.max(1, Math.min(32, rootActions.size()));
+            int maxSteps = 64;
+
+            StringBuilder out = new StringBuilder(16384);
+            out.append("{\"ok\":true,\"leaves\":[");
+            int emitted = 0;
+            for (int ci = 0; ci < candidates.size() && emitted < maxCandidates; ci++) {
+                int candidateIdx = candidates.get(ci);
+                HeadlessBattleController sim = new HeadlessBattleController(0L);
+                sim.restoreState(base);
+                List<HeadlessBattleController.LegalAction> actions = sim.getLegalActions();
+                if (candidateIdx < 0 || candidateIdx >= actions.size()) continue;
+                HeadlessBattleController.LegalAction first = actions.get(candidateIdx);
+                boolean turnEnded = false;
+                int steps = 1;
+                if (first.kind == HeadlessBattleController.LegalAction.Kind.END_TURN) {
+                    turnEnded = sim.resolveEnemyTurnAndReset();
+                    // turn ended regardless; resolveEnemyTurnAndReset returns whether next turn should begin.
+                } else {
+                    sim.stepAction(first);
+                }
+                int guard = 0;
+                while (!turnEnded && !sim.isBattleOver() && guard++ < maxSteps) {
+                    List<HeadlessBattleController.LegalAction> legal = sim.getLegalActions();
+                    if (legal == null || legal.isEmpty()) break;
+                    int pick = pickHeuristicAction(sim, legal);
+                    if (pick < 0 || pick >= legal.size()) break;
+                    HeadlessBattleController.LegalAction la = legal.get(pick);
+                    if (la.kind == HeadlessBattleController.LegalAction.Kind.END_TURN) {
+                        sim.resolveEnemyTurnAndReset();
+                        turnEnded = true;
+                        break;
+                    }
+                    sim.stepAction(la);
+                    steps++;
+                }
+                // If action cap hit while still in TARGETING, end the turn deterministically.
+                if (!turnEnded && !sim.isBattleOver()) {
+                    List<HeadlessBattleController.LegalAction> legal = sim.getLegalActions();
+                    if (legal != null && !legal.isEmpty()) {
+                        sim.resolveEnemyTurnAndReset();
+                        turnEnded = true;
+                    }
+                }
+                int terminal = sim.isBattleOver() ? (sim.isVictory() ? 1 : -1) : 0;
+                String leafObs;
+                HeadlessBattleController savedCtrl = this.ctrl;
+                List<HeadlessBattleController.LegalAction> savedActions = this.cachedLegalActions;
+                boolean savedStopped = this.rollingStoppedThisTurn;
+                boolean savedEquip = this.inEquipPhase;
+                try {
+                    this.ctrl = sim;
+                    this.rollingStoppedThisTurn = true;
+                    this.inEquipPhase = false;
+                    leafObs = buildObsJson(false, "TARGETING", true, false);
+                } finally {
+                    this.ctrl = savedCtrl;
+                    this.cachedLegalActions = savedActions;
+                    this.rollingStoppedThisTurn = savedStopped;
+                    this.inEquipPhase = savedEquip;
+                }
+                if (emitted > 0) out.append(',');
+                out.append("{\"act_idx\":").append(candidateIdx)
+                        .append(",\"terminal\":").append(terminal)
+                        .append(",\"steps\":").append(steps)
+                        .append(",\"obs\":").append(leafObs).append('}');
+                emitted++;
+            }
+            out.append("]}");
+            return out.toString();
+        } catch (Throwable t) {
+            try { t.printStackTrace(System.err); } catch (Throwable ignored) {}
+            return "{\"ok\":false,\"leaves\":[],\"error\":" + jsonStr(String.valueOf(t)) + "}";
+        }
     }
 
     private void appendDecisionOptionsJson(
@@ -1696,6 +1916,7 @@ public class HeadlessGymServer {
         } else if (c != null) {
             prior = expertPriorWeight * (c.isPositive() ? 0.15f * Math.max(0, tier) : -0.3f);
         }
+        if (!Float.isFinite(prior)) prior = 0f;
 
         sb.append("{\"type\":").append(optType)
                 .append(",\"tier\":").append(tier)
@@ -1755,6 +1976,7 @@ public class HeadlessGymServer {
             subCounts[10] = extraMonHp;
             prior -= 0.04f * extraMonHp;
         }
+        if (!Float.isFinite(prior)) prior = 0f;
 
         sb.append("{\"type\":").append(optType)
                 .append(",\"tier\":").append(Math.round(modTierSum))

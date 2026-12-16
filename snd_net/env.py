@@ -200,6 +200,31 @@ class SNDGymEnv:
     def get_loadout_obs(self) -> list[dict[str, Any]]:
         return self._rpc({"cmd": "get_loadout_obs"}).get("obs_list", [])
 
+    def get_last_turn_end_obs(self) -> dict[str, Any] | None:
+        """Post-enemy-turn, pre-next-roll leaf observation captured on the last END_TURN."""
+        resp = self._rpc({"cmd": "turn_end_obs"})
+        obs = resp.get("obs")
+        return obs if isinstance(obs, dict) else None
+
+    def simulate_turn_candidates(
+        self, candidate_indices: list[int] | None = None
+    ) -> list[dict[str, Any]]:
+        """Deterministically simulate each TARGETING candidate to turn end (incl. enemy turn).
+
+        Returns leaf dicts with keys: act_idx, terminal (1/-1/0), steps, obs. The real
+        env state is not modified.
+        """
+        payload: dict[str, Any] = {"cmd": "simulate_turn"}
+        if candidate_indices is not None:
+            payload["candidate_indices"] = [int(i) for i in candidate_indices]
+        try:
+            resp = self._rpc(payload)
+            return list(resp.get("leaves", []))
+        except (EOFError, BrokenPipeError, OSError):
+            self.close()
+            self._start_proc()
+            return []
+
     def select_loadout(self, idx: int) -> dict[str, Any]:
         return self._rpc({"cmd": "select_loadout", "idx": int(idx)})
 

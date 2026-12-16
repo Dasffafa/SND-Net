@@ -378,6 +378,24 @@ class SNDEntityTransformer(nn.Module):
 
         # Value & auxiliary heads (from GLOBAL token & Hero sides)
         self.value_head = nn.Sequential(nn.Linear(d, d), nn.GELU(), nn.Linear(d, 1))
+        # Turn-end value head: predicts expected battle return from the post-enemy-turn,
+        # pre-next-roll state (heroes + monsters + global context).
+        self.turn_value_head = nn.Sequential(nn.Linear(d * 3 + 1, d), nn.GELU(), nn.Linear(d, 1))
+        # Zero-init the residual output layer so a scripted linear prior alone defines
+        # the initial turn value; thereafter residual + script weights train together.
+        nn.init.zeros_(self.turn_value_head[-1].weight)
+        nn.init.zeros_(self.turn_value_head[-1].bias)
+        # Scripted linear prior over hand-crafted state features:
+        # [hero_hp_total, hero_die_mean_sum, monster_hp_total, monster_die_mean_sum,
+        #  hero_alive, monster_alive, hero_shields_total, hero_poison_total,
+        #  min(mana, max_mana)/5]  # end-of-turn overflow is clipped and worthless
+        # Lower per-HP weight; hero count weighted higher; retained mana valued at
+        # 1.5x its face-value unit (mana feature is pip/5, so 1.5 * y).
+        default_script = torch.tensor(
+            [0.02, 0.02, -0.04, -0.02, 0.15, 0.0, 0.02, -0.04, 0.03],
+            dtype=torch.float32,
+        )
+        self.turn_script_w = nn.Parameter(default_script)
         self.pwin_head = nn.Linear(d, 1)
         self.levels_left_head = nn.Linear(d, 1)
         self.non_perma_death_head = nn.Linear(d, 1)
@@ -465,7 +483,8 @@ class SNDEntityTransformer(nn.Module):
 
         up_gather = batch["hero_up_idx"].view(B, max_H, 1, 1).expand(-1, -1, 1, d)
         in_battle = (batch["global_vec"][:, GLOBAL_IN_BATTLE_IDX] > 0.5).view(B, 1, 1)
-        up_active = batch["hero_alive_mask"].unsqueeze(-1) & in_battle
+        is_turn_end_3d = batch["is_turn_end"].view(B, 1, 1)
+        up_active = batch["hero_alive_mask"].unsqueeze(-1) & in_battle & (~is_turn_end_3d)
         hero_up_eff = torch.gather(h_sides_proj, 2, up_gather).squeeze(2) * up_active  # [B, max_H, d]
 
         h_trig_pool = self.trig_enc(
@@ -727,11 +746,32 @@ class SNDEntityTransformer(nn.Module):
         act_logits = act_logits + self.item_prior_alpha * batch["act_prior"]
         act_logits = act_logits.masked_fill(~batch["act_mask"], float("-inf"))
 
+        # Turn-end state value: pooled hero + monster representations + global context.
+        h_denom = batch["hero_valid_mask"].sum(dim=1, keepdim=True).clamp(min=1).to(x.dtype)
+        h_pool = (h_feats * batch["hero_valid_mask"].unsqueeze(-1)).sum(dim=1) / h_denom
+        max_M = batch["mon_tok_indices"].shape[1]
+        if max_M > 0:
+            m_idx = batch["mon_tok_indices"].clamp(0, max_T - 1).unsqueeze(-1).expand(-1, -1, d)
+            m_feats = torch.gather(x, 1, m_idx)
+            m_tok_valid = batch["mon_valid_mask"] & batch["tok_mask"].gather(
+                1, batch["mon_tok_indices"].clamp(0, max_T - 1)
+            )
+            m_denom = m_tok_valid.sum(dim=1, keepdim=True).clamp(min=1).to(x.dtype)
+            m_pool = (m_feats * m_tok_valid.unsqueeze(-1)).sum(dim=1) / m_denom
+        else:
+            m_pool = torch.zeros_like(h_pool)
+        turn_value_in = torch.cat(
+            [g_out, h_pool, m_pool, batch["is_turn_end"].float().unsqueeze(-1)],
+            dim=-1,
+        )
+        script_value = (batch["turn_script_features"] * self.turn_script_w).sum(dim=-1)
+
         return {
             "stop_logit": stop_logit,
             "lock_logits": lock_logits,
             "act_logits": act_logits,
             "value": self.value_head(g_out).squeeze(-1),
+            "turn_value": self.turn_value_head(turn_value_in).squeeze(-1) + script_value,
             "pwin_logit": self.pwin_head(g_out).squeeze(-1),
             "levels_left": self.levels_left_head(g_out).squeeze(-1),
             "non_perma_death": torch.sigmoid(self.non_perma_death_head(g_out).squeeze(-1)),
@@ -822,5 +862,65 @@ def load_checkpoint_model(
                 flush=True,
             )
     else:
-        model.load_state_dict(sd, strict=True)
+        model_sd = model.state_dict()
+        missing = [k for k in model_sd if k not in sd]
+        unexpected = [k for k in sd if k not in model_sd]
+        shape_ok = all(
+            tuple(sd[k].shape) == tuple(model_sd[k].shape) for k in sd if k in model_sd
+        )
+        if (
+            missing
+            and not unexpected
+            and shape_ok
+            and all(k.startswith("turn_value_head.") or k == "turn_script_w" for k in missing)
+        ):
+            # Older checkpoints predate the turn-end value head; keep all other weights.
+            model.load_state_dict(sd, strict=False)
+            print(
+                f"[load_checkpoint_model] Initialized new turn_value_head for {path} "
+                f"(loaded={len(sd)}, missing={len(missing)})",
+                flush=True,
+            )
+        else:
+            model.load_state_dict(sd, strict=True)
     return model, ckpt, cfg
+
+
+def set_turn_script_prior(
+    model: SNDEntityTransformer,
+    coeffs: list[float] | tuple[float, ...],
+    freeze: bool = False,
+) -> None:
+    """Initialize the turn-value linear script prior.
+
+    Accepts:
+      * 4 coefficients ``[x, y, z, a]``:
+        ``hero_hp_total*x + hero_die_mean_sum*y - monster_hp_total*z
+        - monster_die_mean_sum*a``; extra defaults: hero_alive=0.15,
+        shields=0.02, poison=-0.04 (2x), retained mana=1.5*y (feature is mana/5).
+      * 8 legacy raw weights (adds retained mana=1.5*hero_die weight).
+      * 9 raw weights for all features:
+        [hero_hp_total, hero_die_mean_sum, monster_hp_total, monster_die_mean_sum,
+         hero_alive, monster_alive, hero_shields_total, hero_poison_total, mana/5]
+    """
+    if len(coeffs) == 4:
+        x, y, z, a = (float(c) for c in coeffs)
+        w = torch.tensor(
+            [x, y, -z, -a, 0.15, 0.0, 0.02, -0.04, 1.5 * y],
+            dtype=torch.float32,
+        )
+    elif len(coeffs) == 8:
+        raw = [float(c) for c in coeffs]
+        w = torch.tensor(raw + [1.5 * raw[1]], dtype=torch.float32)
+    elif len(coeffs) == 9:
+        w = torch.tensor([float(c) for c in coeffs], dtype=torch.float32)
+    else:
+        raise ValueError("turn script coeffs must have 4, 8 or 9 values")
+    with torch.no_grad():
+        model.turn_script_w.copy_(w.to(model.turn_script_w.device))
+    model.turn_script_w.requires_grad_(not freeze)
+    # Reset residual head output to zero so initial turn_value == scripted formula.
+    last = model.turn_value_head[-1]
+    with torch.no_grad():
+        last.weight.zero_()
+        last.bias.zero_()

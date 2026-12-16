@@ -107,23 +107,22 @@ public class EventPhaseTest {
                 break;
             }
         }
-        if (t1c != null) {
-            HeadlessBattleController ctrl2 = newReadyCtrl(107L);
-            DungeonContext ctx2 = ctrl2.getContext();
-            ctx2.getParty().addItem(t1a);
-            ctx2.getParty().addItem(t1b);
-            ctrl2.enqueueDecisionPhase(new ChoicePhase(
-                    new ChoiceType(ChoiceType.ChoiceStyle.Optional, 1),
-                    Arrays.<Choosable>asList(t1c, new SkipChoosable())));
-            ctrl2.enqueueDecisionPhase(new ItemCombinePhase(ItemCombinePhase.CombineType.ZeroToThreeToSingle));
-            ctrl2.stepDecisionRaw(0); // Accept ChoicePhase -> adds t1c
-            check(ctrl2.hasPendingChoices(), "ItemCombinePhase remains in queue");
-            HeadlessBattleController.PendingDecision refreshed = ctrl2.getCurrentDecision();
-            check(refreshed.combineToLose != null && refreshed.combineToLose.size() == 3,
-                    "ItemCombinePhase recomputes combineToLose after preceding inventory change");
-            ctrl2.stepDecisionRaw(0); // Accept combine -> discards all 3, grants 1
-            check(ctx2.getParty().getItems().size() == 1, "Refreshed combine discards 3 and grants 1");
-        }
+        check(t1c != null, "Third tier-1 item exists for queue refresh test");
+        HeadlessBattleController ctrl2 = newReadyCtrl(107L);
+        DungeonContext ctx2 = ctrl2.getContext();
+        ctx2.getParty().addItem(t1a);
+        ctx2.getParty().addItem(t1b);
+        ctrl2.enqueueDecisionPhase(new ChoicePhase(
+                new ChoiceType(ChoiceType.ChoiceStyle.Optional, 1),
+                Arrays.<Choosable>asList(t1c, new SkipChoosable())));
+        ctrl2.enqueueDecisionPhase(new ItemCombinePhase(ItemCombinePhase.CombineType.ZeroToThreeToSingle));
+        ctrl2.stepDecisionRaw(0); // Accept ChoicePhase -> adds t1c
+        check(ctrl2.hasPendingChoices(), "ItemCombinePhase remains in queue");
+        HeadlessBattleController.PendingDecision refreshed = ctrl2.getCurrentDecision();
+        check(refreshed.combineToLose != null && refreshed.combineToLose.size() == 3,
+                "ItemCombinePhase recomputes combineToLose after preceding inventory change");
+        ctrl2.stepDecisionRaw(0); // Accept combine -> discards all 3, grants 1
+        check(ctx2.getParty().getItems().size() == 1, "Refreshed combine discards 3 and grants 1");
     }
 
     private static void testPositionSwapPhase() {
@@ -162,20 +161,19 @@ public class EventPhaseTest {
         Choosable c1 = ModifierLib.byName("top.疼痛");
         Choosable c2 = ModifierLib.byName("滑溜骰子^1");
         Choosable c5 = ModifierLib.byName("怪物护盾^2");
-        if (c1 != null && c2 != null && c5 != null) {
-            List<Choosable> opts = Arrays.asList(c1, c2, c5);
-            ChoiceType ct = new ChoiceType(ChoiceType.ChoiceStyle.PointBuy, -3);
-            ctrl.enqueueDecisionPhase(new ChoicePhase(ct, opts));
-            List<Integer> codes = ctrl.getLegalDecisionActionCodes();
-            check(!codes.contains(-20), "PointBuy cannot confirm empty selection");
-            for (int code : codes) {
-                if (code >= 0) {
-                    check(HeadlessBattleController.isValidPointBuySum(opts.get(code).getTier(), -3, true)
-                            || opts.get(code).getTier() >= -4, "No unreachable PointBuy option");
-                }
+        check(c1 != null && c2 != null && c5 != null, "PointBuy test modifiers exist");
+        List<Choosable> opts = Arrays.asList(c1, c2, c5);
+        ChoiceType ct = new ChoiceType(ChoiceType.ChoiceStyle.PointBuy, -3);
+        ctrl.enqueueDecisionPhase(new ChoicePhase(ct, opts));
+        List<Integer> codes = ctrl.getLegalDecisionActionCodes();
+        check(!codes.contains(-20), "PointBuy cannot confirm empty selection");
+        for (int code : codes) {
+            if (code >= 0) {
+                check(HeadlessBattleController.isValidPointBuySum(opts.get(code).getTier(), -3, true)
+                        || opts.get(code).getTier() >= -4, "No unreachable PointBuy option");
             }
-            ctrl.stepDecisionRaw(0);
         }
+        ctrl.stepDecisionRaw(0);
 
         // Optional with SkipChoosable
         Item bonus = ItemLib.byName("箭矢");

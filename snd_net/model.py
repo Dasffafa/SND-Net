@@ -814,10 +814,11 @@ def load_checkpoint_model(
                 loadable[k] = v
         missing, _ = model.load_state_dict(loadable, strict=False)
         if missing or unexpected or mismatched:
+            mismatch_preview = f" ({', '.join(mismatched[:5])})" if mismatched else ""
             print(
                 f"[load_checkpoint_model] Partial load {path}: "
                 f"loaded={len(loadable)}, missing={len(missing)}, "
-                f"unexpected={len(unexpected)}, shape_mismatch={len(mismatched)}",
+                f"unexpected={len(unexpected)}, shape_mismatch={len(mismatched)}{mismatch_preview}",
                 flush=True,
             )
     else:

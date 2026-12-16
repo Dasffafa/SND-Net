@@ -443,7 +443,7 @@ def encode_obs(obs: dict[str, Any]) -> EncodedObs:
         hero_col[i] = max(0, int(h.get("col", 0)) + 1)
         hero_size[i] = max(0, int(h.get("size", 0)) + 1)
         hero_slot[i] = max(1, min(MAX_SLOTS, slot + 1))
-        hero_up_idx[i] = max(0, min(5, int(h.get("up_idx", 0))))
+        hero_up_idx[i] = 0 if is_turn_end else max(0, min(5, int(h.get("up_idx", 0))))
         hero_alive_mask[i] = not dead
         hero_reroll_mask[i] = (not dead) and can_reroll
 

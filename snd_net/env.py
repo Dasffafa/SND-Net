@@ -206,6 +206,26 @@ class SNDGymEnv:
         obs = resp.get("obs")
         return obs if isinstance(obs, dict) else None
 
+    def search_begin(self) -> int | None:
+        resp = self._rpc({"cmd": "search_begin"})
+        if not resp.get("ok"):
+            return None
+        return int(resp.get("state_id", -1))
+
+    def search_expand(self, state_id: int, candidate_indices: list[int]) -> list[dict[str, Any]]:
+        resp = self._rpc({
+            "cmd": "search_expand",
+            "state_id": int(state_id),
+            "candidate_indices": [int(i) for i in candidate_indices],
+        })
+        return list(resp.get("results", []))
+
+    def search_clear(self) -> None:
+        try:
+            self._rpc({"cmd": "search_clear"})
+        except Exception:
+            pass
+
     def simulate_turn_candidates(
         self, candidate_indices: list[int] | None = None
     ) -> list[dict[str, Any]]:

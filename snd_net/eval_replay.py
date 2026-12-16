@@ -234,6 +234,7 @@ def evaluate_fixed_seeds(
                                     device,
                                     stochastic=(mode == "stochastic"),
                                     rng=rng,
+                                    root_obs=obs,
                                 )
                                 if planned is not None:
                                     action = int(planned)
@@ -419,7 +420,9 @@ def generate_replay_from_model(
                 act_descs = labels.get("action_descs", [])
                 act_idx = int(torch.distributions.Categorical(probs=torch.from_numpy(probs)).sample().item()) if stochastic else int(probs.argmax())
                 if turn_plan and phase == "TARGETING":
-                    planned, _leaves, _scores = plan_turn_action(env, model, device, stochastic=stochastic)
+                    planned, _leaves, _scores = plan_turn_action(
+                        env, model, device, stochastic=stochastic, root_obs=obs_raw
+                    )
                     if planned is not None:
                         act_idx = int(planned)
                         probs = np.zeros_like(probs)

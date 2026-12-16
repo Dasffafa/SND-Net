@@ -6,6 +6,7 @@ import torch
 
 from snd_net.model import ModelConfig, SNDEntityTransformer, set_turn_script_prior
 from snd_net.tokenizer import collate_obs, encode_obs
+from snd_net.turn_plan import beam_search_turn, select_candidate_indices
 
 
 def _eff(t: int = 1, v: int = 2) -> dict:
@@ -103,3 +104,59 @@ def test_turn_script_prior_values_retained_mana_at_1_5x() -> None:
     with torch.no_grad():
         value_over = float(model(batch_over)["turn_value"][0].item())
     assert abs(value_over - value) < 1e-5
+
+
+def test_select_candidate_indices_respects_act_kind() -> None:
+    import numpy as np
+
+    logits = np.array([1.0, -5.0, 3.0, 2.0], dtype=np.float32)
+    mask = np.array([True, True, True, True], dtype=bool)
+    act_kind = np.array([0, 2, 0, 1], dtype=np.int64)  # END_TURN at index 1
+    chosen = select_candidate_indices(logits, mask, top_k=2, include_end_turn=True, act_kind=act_kind)
+    assert chosen[:2] == [2, 3]
+    assert 1 in chosen
+
+
+def test_beam_search_max_depth_forces_end_turn_leaf() -> None:
+    root = _obs(0)
+    root["actions"] = [
+        {"kind": 0, "src_type": 1, "src_idx": 0, "tgt_type": 2, "tgt_idx": 0, "hit_h": [], "hit_m": [0], "preview": [0.0] * 16},
+        {"kind": 2, "src_type": 0, "src_idx": 0, "tgt_type": 0, "tgt_idx": 0, "hit_h": [], "hit_m": [], "preview": [0.0] * 16},
+    ]
+    mid = _obs(0)
+    mid["actions"] = [
+        {"kind": 2, "src_type": 0, "src_idx": 0, "tgt_type": 0, "tgt_idx": 0, "hit_h": [], "hit_m": [], "preview": [0.0] * 16},
+    ]
+    leaf = _obs(1)
+
+    class _FakeSearchEnv:
+        def __init__(self) -> None:
+            self.cleared = False
+
+        def search_begin(self) -> int:
+            return 1
+
+        def search_expand(self, state_id: int, candidate_indices: list[int]) -> list[dict]:
+            if state_id == 1:
+                return [
+                    {
+                        "act_idx": int(i),
+                        "type": "leaf" if i == 1 else "node",
+                        "state_id": 2,
+                        "terminal": -1 if i == 1 else 0,
+                        "obs": leaf if i == 1 else mid,
+                    }
+                    for i in candidate_indices
+                ]
+            return [{"act_idx": 0, "type": "leaf", "state_id": -1, "terminal": 1, "obs": leaf}]
+
+        def search_clear(self) -> None:
+            self.cleared = True
+
+    env = _FakeSearchEnv()
+    model = SNDEntityTransformer(ModelConfig.cpu_test())
+    res = beam_search_turn(env, model, torch.device("cpu"), root, beam_width=2, branch_k=2, max_depth=1)
+    assert env.cleared is True
+    assert res["best_action"] == 0
+    assert res["best_seq"] == [0, 0]
+    assert abs(float(res["teacher_probs"].sum()) - 1.0) < 1e-5

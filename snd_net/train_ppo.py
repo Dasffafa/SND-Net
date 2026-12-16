@@ -33,6 +33,7 @@ from snd_net.eval_replay import (
     evaluate_fixed_seeds,
 )
 from snd_net.model import ModelConfig, SNDEntityTransformer, load_checkpoint_model, set_turn_script_prior
+from snd_net.turn_plan import beam_search_turn
 from snd_net.tokenizer import EncodedObs, PHASE_TO_ID, collate_obs, encode_obs
 
 
@@ -359,6 +360,9 @@ def run_training(args: argparse.Namespace) -> None:
     failure_pool: list[tuple[int, str]] = []
     ep_is_retry = [False] * n_envs
     ep_is_snapshot = [False] * n_envs
+    # Turn-end leaf observations persist across rollout updates until their battle ends.
+    # Each entry accumulates discounted rewards step-by-step, so no rollout-boundary drop.
+    turn_pending: list[list[dict]] = [[] for _ in range(n_envs)]
     ep_ids = [i * 100000 for i in range(n_envs)]
     battle_ids = [i * 1000000 for i in range(n_envs)]
     ep_returns = [0.0 for _ in range(n_envs)]
@@ -369,6 +373,7 @@ def run_training(args: argparse.Namespace) -> None:
     ep_trace_step: list[int] = [0 for _ in range(n_envs)]
     ep_cached_labels: list[dict] = [{} for _ in range(n_envs)]
     eff_names = envs[0].eff_names
+    search_rng = np.random.default_rng(args.seed + 12345)
     best_ep_id = -1
     best_ep_trace: list[str] = []
     ep_wins = 0
@@ -385,8 +390,8 @@ def run_training(args: argparse.Namespace) -> None:
         record_updated = False
         t0 = time.time()
         per_env_records: list[list[StepRecord]] = [[] for _ in range(n_envs)]
-        turn_pending: list[list[dict]] = [[] for _ in range(n_envs)]
         turn_leaf_samples: list[tuple[EncodedObs, float]] = []
+        search_samples: list[tuple[EncodedObs, list[int], np.ndarray]] = []
         completed_ep_rets: list[float] = []
         fresh_completed = 0
         snapshot_completed = 0
@@ -468,6 +473,34 @@ def run_training(args: argparse.Namespace) -> None:
 
                 opt_probs = F.softmax(out["act_logits"][e_i], dim=-1).cpu().numpy() if phase_cur in OPTION_PHASES else None
                 decisions.append((enc, is_roll, val, pwin, lvl, phase_cur, act_idx, stop_act, lock_sample, lp, opt_probs, roll_probs, stop_lp if is_roll else 0.0, lock_lps if is_roll else None))
+
+            # 1.5) Playout-cap search distillation: on a fraction of TARGETING states,
+            # run multi-step beam search (policy prior + exact engine transitions +
+            # turn_value leaves) and record the search-improved root policy target.
+            if (
+                float(getattr(args, "search_train_prob", 0.0)) > 0.0
+                and update >= int(getattr(args, "search_start_update", 0))
+            ):
+                for e_i, d in enumerate(decisions):
+                    phase_cur_d = d[5]
+                    if phase_cur_d != "TARGETING":
+                        continue
+                    if float(search_rng.random()) >= float(args.search_train_prob):
+                        continue
+                    result = beam_search_turn(
+                        envs[e_i],
+                        model,
+                        device,
+                        obs_raw_list[e_i],
+                        beam_width=int(getattr(args, "search_beam_width", 2)),
+                        branch_k=int(getattr(args, "search_top_k", 4)),
+                        max_depth=int(getattr(args, "search_max_depth", 8)),
+                        temperature=float(getattr(args, "search_temp", 0.05)),
+                    )
+                    teacher_idx = result.get("candidate_indices", [])
+                    teacher_probs = result.get("teacher_probs")
+                    if teacher_idx and teacher_probs is not None and len(teacher_probs) == len(teacher_idx):
+                        search_samples.append((d[0], teacher_idx, teacher_probs))
 
             # 2) 各环境阻塞式 IPC 并行执行（读管道时释放 GIL）
             futures = []
@@ -598,7 +631,14 @@ def run_training(args: argparse.Namespace) -> None:
                 )
                 per_env_records[e_i].append(rec)
 
-                # Turn-end leaf states: value target is realized battle return-to-go.
+                # Accumulate this step's reward into every pending turn leaf of the current battle.
+                cur_b_id = battle_ids[e_i]
+                for pend in turn_pending[e_i]:
+                    if int(pend["battle_id"]) == int(cur_b_id):
+                        pend["reward_sum"] += float(pend["disc"]) * float(reward)
+                        pend["disc"] *= float(args.gamma)
+
+                # Turn-end leaf states: created after current reward (leaf is post-enemy-turn).
                 if info.get("turn_ended"):
                     try:
                         leaf_obs_raw = envs[e_i].get_last_turn_end_obs()
@@ -607,7 +647,8 @@ def run_training(args: argparse.Namespace) -> None:
                     if leaf_obs_raw is not None:
                         turn_pending[e_i].append({
                             "obs": encode_obs(leaf_obs_raw),
-                            "start_idx": len(per_env_records[e_i]),
+                            "reward_sum": 0.0,
+                            "disc": 1.0,
                             "battle_id": battle_ids[e_i],
                         })
 
@@ -620,24 +661,19 @@ def run_training(args: argparse.Namespace) -> None:
                             break
                         prev_r.has_battle_target = True
                         prev_r.target_npd = npd
-                    # Backfill turn-leaf values from the recorded rewards after each leaf.
-                    recs_e = per_env_records[e_i]
-                    remaining = []
+                    # Flush all turn leaves belonging to this battle (may span updates).
+                    keep = []
                     for pend in turn_pending[e_i]:
-                        if int(pend["battle_id"]) != b_id:
-                            continue
-                        start_idx = int(pend["start_idx"])
-                        target = 0.0
-                        disc = 1.0
-                        for k in range(start_idx, len(recs_e)):
-                            target += disc * float(recs_e[k].reward)
-                            disc *= float(args.gamma)
-                        turn_leaf_samples.append((pend["obs"], float(target)))
-                    turn_pending[e_i] = remaining
+                        if int(pend["battle_id"]) == int(b_id):
+                            turn_leaf_samples.append((pend["obs"], float(pend["reward_sum"])))
+                        else:
+                            keep.append(pend)
+                    turn_pending[e_i] = keep
                     battle_ids[e_i] += 1
 
                 # 若整局结束，把真实胜负和剩余关卡数回填到本局所有步
                 if done:
+                    turn_pending[e_i].clear()
                     won = bool(info.get("victory", False))
                     if ep_is_snapshot[e_i]:
                         snapshot_completed += 1
@@ -799,7 +835,9 @@ def run_training(args: argparse.Namespace) -> None:
         total_macro_kl = 0.0
         total_micro_kl = 0.0
         total_turn_v_loss = 0.0
+        total_search_loss = 0.0
         n_turn_v_mb = 0
+        n_search_mb = 0
         n_macro_samples = 0
         n_micro_samples = 0
         n_mb = 0
@@ -941,6 +979,28 @@ def run_training(args: argparse.Namespace) -> None:
                     total_turn_v_loss += float(tv_loss.item())
                     n_turn_v_mb += 1
 
+            # Search-improved policy distillation (cross-entropy to planner distribution).
+            if search_samples and float(getattr(args, "search_distill_coef", 0.0)) > 0.0:
+                perm = np.random.permutation(len(search_samples))
+                for start in range(0, len(perm), args.minibatch):
+                    chunk = [search_samples[int(i)] for i in perm[start : start + args.minibatch]]
+                    sb = collate_obs([c[0] for c in chunk], device)
+                    sout = model(sb)
+                    log_probs = F.log_softmax(sout["act_logits"], dim=-1)
+                    per_sample = []
+                    for row_i, (_obs, idxs, probs) in enumerate(chunk):
+                        idx_t = torch.tensor(idxs, dtype=torch.long, device=device)
+                        p_t = torch.tensor(probs, dtype=torch.float32, device=device)
+                        per_sample.append(-(log_probs[row_i][idx_t] * p_t).sum())
+                    ce_loss = torch.stack(per_sample).mean()
+                    loss = float(getattr(args, "search_distill_coef", 0.5)) * ce_loss
+                    optimizer.zero_grad()
+                    loss.backward()
+                    nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                    optimizer.step()
+                    total_search_loss += float(ce_loss.item())
+                    n_search_mb += 1
+
         dt = time.time() - t0
         sps = N / max(1e-6, dt)
         ret_str = f"{np.mean(completed_ep_rets):+.3f}" if completed_ep_rets else "  n/a "
@@ -1019,6 +1079,8 @@ def run_training(args: argparse.Namespace) -> None:
                 "micro_adv_mean": round(float(adv[~is_macro_all].mean()), 6) if (~is_macro_all).any() else None,
                 "turn_v_loss": round(total_turn_v_loss / max(1, n_turn_v_mb), 6) if n_turn_v_mb else None,
                 "turn_leaves": len(turn_leaf_samples),
+                "search_distill_loss": round(total_search_loss / max(1, n_search_mb), 6) if n_search_mb else None,
+                "search_samples": len(search_samples),
                 "ret": round(float(np.mean(completed_ep_rets)), 6) if completed_ep_rets else None,
                 "alpha": round(float(model.item_prior_alpha.item()), 6),
                 "wins": ep_wins,
@@ -1069,6 +1131,13 @@ def main() -> None:
     )
     p.add_argument("--freeze-turn-script", action="store_true", help="冻结线性脚本先验权重，只训练深网残差")
     p.add_argument("--turn-plan-eval", action="store_true", help="评估/复盘 TARGETING 时使用确定性回合末模拟 + turn_value 选择动作")
+    p.add_argument("--search-train-prob", type=float, default=0.05, help="训练采样时对 TARGETING 步开启回合末搜索蒸馏的概率（0 关闭）")
+    p.add_argument("--search-start-update", type=int, default=0, help="从该 update 起开启训练期搜索蒸馏")
+    p.add_argument("--search-top-k", type=int, default=4, help="每步搜索用 act_scorer 先验筛选的候选动作数")
+    p.add_argument("--search-beam-width", type=int, default=2, help="多步回合内 beam 宽度")
+    p.add_argument("--search-max-depth", type=int, default=8, help="多步搜索最大动作深度")
+    p.add_argument("--search-temp", type=float, default=0.05, help="叶节点价值转教师分布的温度")
+    p.add_argument("--search-distill-coef", type=float, default=0.5, help="搜索教师分布蒸馏损失权重")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--cpu", action="store_true")
     p.add_argument("--run-name", type=str, default="", help="训练批次名称（自动在 H:\\SND-Net-Data\\{checkpoints,replays,logs}\\<run-name> 下建子目录）")

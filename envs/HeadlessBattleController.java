@@ -205,8 +205,8 @@ public class HeadlessBattleController {
         public final String choiceStyle; // Number, UpToNumber, PointBuy, Optional
         public final int targetValue;    // count k or PointBuy budget v
         public final Set<Integer> chosenIndices = new HashSet<>();
-        public final List<Item> combineToLose;
-        public final Choosable combineReward;
+        public List<Item> combineToLose;
+        public Choosable combineReward;
 
         public PendingDecision(Kind kind, Phase rawPhase, String choiceStyle, int targetValue) {
             this(kind, rawPhase, choiceStyle, targetValue, null, null);
@@ -854,11 +854,34 @@ public class HeadlessBattleController {
         return runVictory;
     }
 
+    private void refreshCurrentDecision() {
+        while (!pendingDecisions.isEmpty()) {
+            PendingDecision pd = pendingDecisions.get(0);
+            if (pd.kind == PendingDecision.Kind.ITEM_COMBINE && pd.rawPhase instanceof ItemCombinePhase) {
+                ItemCombinePhase.CombineType ct = getCombineType((ItemCombinePhase) pd.rawPhase);
+                if (ct == null || ctx == null || ctx.getParty() == null) {
+                    pendingDecisions.remove(0);
+                    continue;
+                }
+                List<Item> toLose = ct.getItemsToLose(new ArrayList<>(ctx.getParty().getItems()));
+                if (toLose == null || toLose.isEmpty()) {
+                    pendingDecisions.remove(0);
+                    continue;
+                }
+                pd.combineToLose = new ArrayList<>(toLose);
+                pd.combineReward = ct.getReward(toLose);
+            }
+            break;
+        }
+    }
+
     public boolean hasPendingChoices() {
+        refreshCurrentDecision();
         return !pendingDecisions.isEmpty();
     }
 
     public PendingDecision getCurrentDecision() {
+        refreshCurrentDecision();
         return pendingDecisions.isEmpty() ? null : pendingDecisions.get(0);
     }
 

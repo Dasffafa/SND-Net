@@ -102,6 +102,19 @@ def test_unified_checkpoint_loader(tmp_path: Path) -> None:
 
     # Legacy incompatible checkpoint must fail explicitly unless allow_partial=True
     legacy_path = tmp_path / "legacy_ckpt.pt"
-    torch.save({"model": {"eff_enc.kw_emb.weight": torch.zeros(10, 64)}}, legacy_path)
+    matching_w = torch.full_like(model.state_dict()["value_head.0.weight"], 0.42)
+    torch.save({
+        "model": {
+            "eff_enc.kw_emb.weight": torch.zeros(10, 64),
+            "global_proj.weight": torch.zeros(128, 99),  # shape mismatch
+            "value_head.0.weight": matching_w,            # shape match
+        }
+    }, legacy_path)
     with pytest.raises(RuntimeError, match="legacy incompatible"):
         load_checkpoint_model(legacy_path, torch.device("cpu"), preset="cpu_test")
+
+    # allow_partial=True skips unexpected & shape-mismatched keys and loads matching ones
+    partial_model, _, _ = load_checkpoint_model(
+        legacy_path, torch.device("cpu"), preset="cpu_test", allow_partial=True
+    )
+    assert torch.allclose(partial_model.state_dict()["value_head.0.weight"], matching_w)

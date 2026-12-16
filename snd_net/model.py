@@ -765,7 +765,8 @@ def load_checkpoint_model(
     if not is_current_arch and not allow_partial:
         raise RuntimeError(
             f"Checkpoint {path} uses a legacy incompatible architecture "
-            "(missing trig_enc / kw_res_emb). Train a fresh model or pass allow_partial=True."
+            "(missing trig_enc / kw_res_emb). Train a fresh model, or pass "
+            "allow_partial=True (--allow-partial-load) to load only shape-matching tensors."
         )
 
     raw_cfg = ckpt.get("cfg") if isinstance(ckpt.get("cfg"), dict) else (
@@ -800,11 +801,23 @@ def load_checkpoint_model(
 
     model = SNDEntityTransformer(cfg).to(device)
     if allow_partial:
-        missing, unexpected = model.load_state_dict(sd, strict=False)
-        if missing or unexpected:
+        model_sd = model.state_dict()
+        loadable: dict[str, torch.Tensor] = {}
+        unexpected: list[str] = []
+        mismatched: list[str] = []
+        for k, v in sd.items():
+            if k not in model_sd:
+                unexpected.append(k)
+            elif tuple(v.shape) != tuple(model_sd[k].shape):
+                mismatched.append(f"{k}({tuple(v.shape)}!={tuple(model_sd[k].shape)})")
+            else:
+                loadable[k] = v
+        missing, _ = model.load_state_dict(loadable, strict=False)
+        if missing or unexpected or mismatched:
             print(
                 f"[load_checkpoint_model] Partial load {path}: "
-                f"missing={len(missing)}, unexpected={len(unexpected)}",
+                f"loaded={len(loadable)}, missing={len(missing)}, "
+                f"unexpected={len(unexpected)}, shape_mismatch={len(mismatched)}",
                 flush=True,
             )
     else:

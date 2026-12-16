@@ -90,11 +90,40 @@ public class EventPhaseTest {
         ItemCombinePhase icp = new ItemCombinePhase(ItemCombinePhase.CombineType.ZeroToThreeToSingle);
         ctrl.enqueueDecisionPhase(icp);
         check(ctrl.hasPendingChoices(), "ItemCombinePhase should be enqueued when items match");
+        HeadlessBattleController.PendingDecision pd = ctrl.getCurrentDecision();
+        int toLoseCount = pd.combineToLose.size();
         int itemsBefore = ctx.getParty().getItems().size();
         ctrl.stepDecisionRaw(0); // Accept (-10)
-        check(ctx.getParty().getItems().size() == itemsBefore, "Combine discards 2 and grants 1 or matches expected delta");
-        check(!ctx.getParty().getItems().contains(t1a) || !ctx.getParty().getItems().contains(t1b),
+        check(ctx.getParty().getItems().size() == itemsBefore - toLoseCount + 1,
+                "Combine discards " + toLoseCount + " and grants 1 item");
+        check(!ctx.getParty().getItems().contains(t1a) && !ctx.getParty().getItems().contains(t1b),
                 "Combined items removed from party");
+
+        // Queue refresh test: preceding ChoicePhase grants a 3rd tier-1 item before ItemCombinePhase runs
+        Item t1c = null;
+        for (Item it : all) {
+            if (!it.isMissingno() && !it.isPotion() && it.getTier() == 1 && it != t1a && it != t1b) {
+                t1c = it;
+                break;
+            }
+        }
+        if (t1c != null) {
+            HeadlessBattleController ctrl2 = newReadyCtrl(107L);
+            DungeonContext ctx2 = ctrl2.getContext();
+            ctx2.getParty().addItem(t1a);
+            ctx2.getParty().addItem(t1b);
+            ctrl2.enqueueDecisionPhase(new ChoicePhase(
+                    new ChoiceType(ChoiceType.ChoiceStyle.Optional, 1),
+                    Arrays.<Choosable>asList(t1c, new SkipChoosable())));
+            ctrl2.enqueueDecisionPhase(new ItemCombinePhase(ItemCombinePhase.CombineType.ZeroToThreeToSingle));
+            ctrl2.stepDecisionRaw(0); // Accept ChoicePhase -> adds t1c
+            check(ctrl2.hasPendingChoices(), "ItemCombinePhase remains in queue");
+            HeadlessBattleController.PendingDecision refreshed = ctrl2.getCurrentDecision();
+            check(refreshed.combineToLose != null && refreshed.combineToLose.size() == 3,
+                    "ItemCombinePhase recomputes combineToLose after preceding inventory change");
+            ctrl2.stepDecisionRaw(0); // Accept combine -> discards all 3, grants 1
+            check(ctx2.getParty().getItems().size() == 1, "Refreshed combine discards 3 and grants 1");
+        }
     }
 
     private static void testPositionSwapPhase() {
@@ -159,6 +188,7 @@ public class EventPhaseTest {
 
     public static void main(String[] args) throws Exception {
         HeadlessBattleController.initOnce();
+        boolean ok = false;
         try {
             testTradePhase();
             testChallengePhase();
@@ -167,8 +197,11 @@ public class EventPhaseTest {
             testHeroChangePhase();
             testPointBuyAndOptional();
             System.out.println("EVENT_PHASE_TEST_OK");
+            ok = true;
+        } catch (Throwable t) {
+            t.printStackTrace();
         } finally {
-            System.exit(0);
+            System.exit(ok ? 0 : 1);
         }
     }
 }

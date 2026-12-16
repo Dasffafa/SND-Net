@@ -139,8 +139,7 @@ flowchart LR
 | `NUM_OPTION_SCALARS` | 27 | 9 类选项 One-Hot + 7 维属性 + 11 维 `sub_counts`（含挑战额外怪物数/血量） |
 | `NUM_ACT_PREVIEW` | 16 | 1 步快照差分预览 |
 | `NUM_TRIG_IDS` / `NUM_TRIG_VALS` | 8 / 5 | 13 元组引擎 AST 触发器原语拆分为 8 个离散 ID + 6-bit 骰面掩码 + 5 个连续值 |
-| `MAX_SIDES` | 6 | 英雄/怪物/选项固有骰面数（`kw`、`traits`、`mods`、`cost_heroes`、`act_tgts`、`mon_tgts` 均已在 `collate_obs` 中改为动态 ragged padding，无静默截断） |
-| `MAX_SLOTS` | 16 | 英雄/怪物纵向空间槽位嵌入容量 |
+| `MAX_SIDES` / `MAX_SLOTS` | 6 / 16 | 引擎固有骰面数与纵向空间槽位容量（`kw`/`traits`/`mods`/`cost_heroes`/`act_tgts`/`mon_tgts` 在 Python 侧采用动态 ragged padding；Java 侧 AST 展开保留防御性上限 `256` 原语与递归 `depth <= 6`） |
 
 数值归一化使用线性截断 `norm_lin(x, scale, lo, hi)`，保留小整数精确等距与可加减性；`future_hp` 允许负值下界 `lo = -30.0` 以保留过量致死缺口。
 
@@ -365,7 +364,7 @@ SND-Net-Data/
 - `LiveAdvisorLauncher`：在真实游戏窗口中叠加 AI 建议，不接管操作；HUD 默认显示，`F8` 隐藏；
 - `LivePlayLauncher` + `play_live.py`：让 AI 在真实窗口中操作，用于录屏展示；
 - HUD 使用 libGDX FreeType 从 Fusion Pixel TTF 增量渲染 10px 字体；
-- 全部训练/评估/实机入口统一通过 `snd_net/model.py` 的 `load_checkpoint_model()` 加载权重：优先读取 `ckpt["cfg"]` 重建模型并默认 `strict=True`（对旧架构直接显式报错，除非显式传 `--allow-partial-load`）；默认数据目录统一由 `snd_net/env.py` 的 `default_data_dir()` 解析。
+- 全部训练/评估/实机入口统一通过 `snd_net/model.py` 的 `load_checkpoint_model()` 加载权重：优先读取 `ckpt["cfg"]` 重建模型并默认 `strict=True`；旧架构默认直接显式报错（若显式传 `--allow-partial-load`，仅加载名称与 shape 均匹配的张量，跳过不匹配层并保持随机初始化）。默认数据目录统一由 `snd_net/env.py` 的 `default_data_dir()` 解析。
 
 ---
 
@@ -376,8 +375,8 @@ SND-Net-Data/
 | Python 3.11+ | `pyproject.toml` 要求 |
 | NumPy >= 1.26 | 观测编码、GAE、采样索引 |
 | PyTorch >= 2.2 | 模型、PPO、GPU/CPU |
-| `pytest >= 8.0` | `tests/test_input_and_ckpt.py`（输入层 ragged padding、未知 phase 报错、`load_checkpoint_model` 单元测试） |
-| JDK 17+ / JDK 21 | 编译并运行无头服务端与确定性测试（`envs/EventPhaseTest.java`、`envs/HeadlessBattleTest.java` 等） |
+| `pytest >= 8.0` | `pyproject.toml` 已配置 `pythonpath = ["."]`，直接运行 `pytest -q` 执行 `tests/test_input_and_ckpt.py` |
+| JDK 17+ / JDK 21 | 编译并运行无头服务端与确定性测试（如 `java -Duser.home=/tmp -cp "build:<snd>" EventPhaseTest`、`HeadlessBattleTest`） |
 | libGDX Headless | 无窗口运行游戏逻辑 |
 | NDJSON over stdin/stdout | Python ↔ Java 协议 |
 | `ThreadPoolExecutor` | 多环境并行推进与标签获取 |

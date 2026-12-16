@@ -82,7 +82,7 @@ Java 端 `HeadlessGymServer.decomposePersonal` / `decomposeGlobal` / `decomposeM
 - **生存与双快照特征**：`hp`、`max_hp`、`hp_ratio`、`shields`、`poison`、`incoming`、**有符号 `future_hp`（`lo = -30.0`，完整保留过量致死缺口以便精确计算救援所需盾/奶量）**、`future_dead`、`in_buffs`、`buffs`、`regen`、`in_poison`、`future_buffs_d`。
 - **行动、重掷与跨战斗状态**：`tier`、`dead`、`used`、`locked`、**`can_reroll`（区分 `AutoLock`/`黏着` 不可重掷骰）**、`is_equip_target`、`open_slots`、`eq_cnt`、`eq_tier`、`has_forced`、`is_perma`（永死标记）、`died_penalty`（曾阵亡半血惩罚）、`cantrip_up`（当前朝上面是否含`戏法`）、`stunned`、`dodge`、`keep_shields`、`back_row`、`cleansable`、连续相对槽位 `rel_pos`。
 - **6 个固有骰面（`h_sides_proj [N_H, 6, d]`）**：共享 `_encode_sides`（`EffEncoder` + `side_pos_emb(0..5)` + 石化/耗竭/虚弱可恢复原面 `orig_t/orig_v`，无原面时 `orig_t=-1 -> PAD=0`），经非空掩码 **Mean + Max 双池化**汇入英雄特征；战斗内寸活英雄的当前朝上面 `hero_up_eff` 通过独立 `hero_up_proj` 注入。
-- **特质与 Buff**：`hero_trig_* [N_H, max_tr_H, ...]` 经共享 `TriggerEncoder`（动态变长 ragged padding + Mean + Max 池化）注入。
+- **特质与 Buff**：`hero_trig_* [N_H, max_tr_H, ...]` 经共享 `TriggerEncoder`（Python 侧动态变长 ragged padding + Mean/Max 池化；Java 侧保留防御性安全上限：单实体最多导出 256 条原语、AST 递归深度上限 6）。
 
 #### C. `MONSTER` Table（`[N_M, ...]`，`NUM_MONSTER_SCALARS = 16`）
 - **离散嵌入**：体型 `mon_size`、纵向槽位 `mon_slot (1..16)`。

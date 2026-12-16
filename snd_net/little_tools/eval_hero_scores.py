@@ -13,7 +13,7 @@ from pathlib import Path
 
 import torch
 
-from snd_net.model import ModelConfig, SNDEntityTransformer
+from snd_net.model import load_checkpoint_model
 from snd_net.tokenizer import collate_obs, encode_obs
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -107,26 +107,7 @@ def dump_heroes_json(col: str, tiers: str, heroes: str, snd_dir: Path) -> list[d
 
 
 def load_model_for_ckpt(ckpt_path: Path, preset: str) -> torch.nn.Module:
-    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
-    sd = ckpt["model"]
-    if "trig_enc.prim_proj.weight" in sd or "eff_enc.kw_res_emb.weight" in sd:
-        if isinstance(ckpt.get("cfg"), dict):
-            raw_cfg = dict(ckpt["cfg"])
-            if "kw_specs" in raw_cfg and isinstance(raw_cfg["kw_specs"], list):
-                raw_cfg["kw_specs"] = tuple(tuple(int(x) for x in r) for r in raw_cfg["kw_specs"])
-            cfg = ModelConfig(**raw_cfg)
-        else:
-            cfg = ModelConfig.cpu_test() if preset == "cpu_test" else ModelConfig.rtx4060()
-        model = SNDEntityTransformer(cfg)
-        model.load_state_dict(sd, strict=True)
-    else:
-        model_src = subprocess.check_output(["git", "-C", str(ROOT), "show", "eeea897:snd_net/model.py"], text=True)
-        mod = types.ModuleType("legacy_model_eeea897")
-        sys.modules["legacy_model_eeea897"] = mod
-        exec(model_src, mod.__dict__)
-        cfg = mod.ModelConfig.cpu_test() if preset == "cpu_test" else mod.ModelConfig.rtx4060()
-        model = mod.SNDEntityTransformer(cfg)
-        model.load_state_dict(sd, strict=True)
+    model, _ckpt, _cfg = load_checkpoint_model(ckpt_path, device=torch.device("cpu"), preset=preset)
     model.eval()
     return model
 

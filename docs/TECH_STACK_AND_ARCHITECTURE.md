@@ -139,8 +139,7 @@ flowchart LR
 | `NUM_OPTION_SCALARS` | 27 | 9 类选项 One-Hot + 7 维属性 + 11 维 `sub_counts`（含挑战额外怪物数/血量） |
 | `NUM_ACT_PREVIEW` | 16 | 1 步快照差分预览 |
 | `NUM_TRIG_IDS` / `NUM_TRIG_VALS` | 8 / 5 | 13 元组引擎 AST 触发器原语拆分为 8 个离散 ID + 6-bit 骰面掩码 + 5 个连续值 |
-| `MAX_SIDES` / `MAX_KW` | 6 / 8 | 骰面数 / 单效果最大关键词槽位 |
-| `MAX_TRAITS` / `MAX_MODS` | 12 / 16 | 单实体最大 AST 触发器原语数 / 全局最大词缀原语数 |
+| `MAX_SIDES` | 6 | 英雄/怪物/选项固有骰面数（`kw`、`traits`、`mods`、`cost_heroes`、`act_tgts`、`mon_tgts` 均已在 `collate_obs` 中改为动态 ragged padding，无静默截断） |
 | `MAX_SLOTS` | 16 | 英雄/怪物纵向空间槽位嵌入容量 |
 
 数值归一化使用线性截断 `norm_lin(x, scale, lo, hi)`，保留小整数精确等距与可加减性；`future_hp` 允许负值下界 `lo = -30.0` 以保留过量致死缺口。
@@ -200,7 +199,7 @@ flowchart LR
 | `pwin_head` | 全局 token | 胜率 logit（辅助） |
 | `levels_left_head` | 全局 token | 可推进关卡数（辅助） |
 | `non_perma_death_head` | 全局 token | 非永久死亡阵亡率（辅助，sigmoid） |
-| `side_val_aux_head` | `h_sides_proj [B, max_H, 6, d]` | 拟合静态骰面估值 `hero_sides_base_val`（辅助） |
+| `side_val_aux_head` | `h_sides_proj [B, max_H, 6, d]` | 在 `hero_valid_mask & hero_alive_mask & hero_sides_nonblank` 上拟合静态骰面估值 `hero_sides_base_val`（辅助） |
 
 ---
 
@@ -366,7 +365,7 @@ SND-Net-Data/
 - `LiveAdvisorLauncher`：在真实游戏窗口中叠加 AI 建议，不接管操作；HUD 默认显示，`F8` 隐藏；
 - `LivePlayLauncher` + `play_live.py`：让 AI 在真实窗口中操作，用于录屏展示；
 - HUD 使用 libGDX FreeType 从 Fusion Pixel TTF 增量渲染 10px 字体；
-- `live_advisor.py` 会从 checkpoint 权重形状推断模型架构，以兼容不含 `cfg` 的旧 checkpoint。
+- 全部训练/评估/实机入口统一通过 `snd_net/model.py` 的 `load_checkpoint_model()` 加载权重：优先读取 `ckpt["cfg"]` 重建模型并默认 `strict=True`（对旧架构直接显式报错，除非显式传 `--allow-partial-load`）；默认数据目录统一由 `snd_net/env.py` 的 `default_data_dir()` 解析。
 
 ---
 
@@ -377,14 +376,14 @@ SND-Net-Data/
 | Python 3.11+ | `pyproject.toml` 要求 |
 | NumPy >= 1.26 | 观测编码、GAE、采样索引 |
 | PyTorch >= 2.2 | 模型、PPO、GPU/CPU |
-| `pytest >= 8.0` | dev 可选依赖；当前仓库没有 Python 测试文件 |
-| JDK 17+ / JDK 21 | 编译并运行无头服务端 |
+| `pytest >= 8.0` | `tests/test_input_and_ckpt.py`（输入层 ragged padding、未知 phase 报错、`load_checkpoint_model` 单元测试） |
+| JDK 17+ / JDK 21 | 编译并运行无头服务端与确定性测试（`envs/EventPhaseTest.java`、`envs/HeadlessBattleTest.java` 等） |
 | libGDX Headless | 无窗口运行游戏逻辑 |
 | NDJSON over stdin/stdout | Python ↔ Java 协议 |
 | `ThreadPoolExecutor` | 多环境并行推进与标签获取 |
 | JVM 回收 | 默认每 60 次 reset 或 20000 步重启 JVM，防止堆累积 |
 | JVM 内存 | 默认 `-Xmx1g`，可用 `SND_JAVA_MAX_HEAP` 调整；`ExitOnOutOfMemoryError` |
-| checkpoint | `model + optimizer + update`；`weights_only=True` 加载 |
+| checkpoint | `model + optimizer + update + cfg`；统一通过 `load_checkpoint_model()` 以 `weights_only=True`、`strict=True` 加载 |
 | 日志 | JSONL，UTF-8 |
 | 复盘 | Markdown，UTF-8 |
 | 跨平台 | Windows PowerShell 脚本与 Linux/macOS shell 命令并存 |

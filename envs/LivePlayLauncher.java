@@ -330,23 +330,14 @@ public class LivePlayLauncher {
         if (opts == null || opts.isEmpty()) return false;
         boolean hasModifier = false;
         for (Choosable c : opts) {
-            if (c instanceof Modifier) {
+            if (c instanceof Modifier && !HeadlessBattleController.isSkipChoosable(c)) {
                 hasModifier = true;
-            } else if (!"skip".equals(c.getName())) {
+            } else if (!HeadlessBattleController.isSkipChoosable(c)) {
                 return false;
             }
         }
         if (!hasModifier) return false;
-        try {
-            Field typeField = ChoicePhase.class.getDeclaredField("choiceType");
-            typeField.setAccessible(true);
-            Object choiceType = typeField.get(cp);
-            Field styleField = choiceType.getClass().getDeclaredField("cs");
-            styleField.setAccessible(true);
-            return "Optional".equals(String.valueOf(styleField.get(choiceType)));
-        } catch (Exception ignored) {
-            return false;
-        }
+        return "Optional".equals(HeadlessBattleController.extractChoiceStyle(cp, null));
     }
 
     private static void skipOptionalTweakChoice(ChoicePhase cp) {

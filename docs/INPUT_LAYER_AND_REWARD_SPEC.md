@@ -70,9 +70,9 @@ Java 端 `HeadlessGymServer.decomposePersonal` / `decomposeGlobal` / `decomposeM
 
 所有连续/整数标量统一采用线性截断归一化 `norm_lin(x, scale, lo, hi)`，保留小整数精确可加减性。
 
-#### A. `GLOBAL` Token（`NUM_GLOBAL_SCALARS = 26` + `MAX_MODS = 16` 条 AST 词缀原语）
+#### A. `GLOBAL` Token（`NUM_GLOBAL_SCALARS = 26` + 变长 AST 词缀原语 `global_mod_*`）
 - `[0..3]`：当前关卡 `level/20`、总关卡 `total/20`、进度比 `level/total`、`is_boss`。
-- `[4..10]`：连续 7 维 `phase` One-Hot（`ROLLING`, `TARGETING`, `LEVEL_END_HERO`, `LEVEL_END_ITEM`, `PARTY_SELECT`, `EQUIP_PHASE`, `LEVEL_END_EVENT`）。
+- `[4..10]`：连续 7 维 `phase` One-Hot（`ROLLING`, `TARGETING`, `LEVEL_END_HERO`, `LEVEL_END_ITEM`, `PARTY_SELECT`, `EQUIP_PHASE`, `LEVEL_END_EVENT`；未知阶段名显式抛出 `ValueError`，不再静默映射为 `TARGETING`）。
 - `[11..16]`：回合数 `turn`、剩余重掷 `rerolls/2`、当前魔力 `mana`、魔力上限 `max_mana`、回合末预计阵亡人数 `num_future_dead/5`、团灭预警 `future_wipe`（已移除冗余 `any_future_dead`）。
 - `[17..20]`：**本回合行动历史**——已用骰子数 `dice_used`（支撑`序列`/`连锁`/`首发`/`第六`）、已施法数 `spells_used`（支撑`集聚`）、`has_last_pip` 与上一动作点数 `last_pip`（支撑`仿效`/`回响`/`既视感`）。
 - `[21..25]`：**事件/点买控制上下文**——`is_multi_or_pointbuy`、`is_event_offer`、剩余可选数 `picks_left`、剩余点买预算 `budget_left`、`in_battle` 标志。
@@ -82,7 +82,7 @@ Java 端 `HeadlessGymServer.decomposePersonal` / `decomposeGlobal` / `decomposeM
 - **生存与双快照特征**：`hp`、`max_hp`、`hp_ratio`、`shields`、`poison`、`incoming`、**有符号 `future_hp`（`lo = -30.0`，完整保留过量致死缺口以便精确计算救援所需盾/奶量）**、`future_dead`、`in_buffs`、`buffs`、`regen`、`in_poison`、`future_buffs_d`。
 - **行动、重掷与跨战斗状态**：`tier`、`dead`、`used`、`locked`、**`can_reroll`（区分 `AutoLock`/`黏着` 不可重掷骰）**、`is_equip_target`、`open_slots`、`eq_cnt`、`eq_tier`、`has_forced`、`is_perma`（永死标记）、`died_penalty`（曾阵亡半血惩罚）、`cantrip_up`（当前朝上面是否含`戏法`）、`stunned`、`dodge`、`keep_shields`、`back_row`、`cleansable`、连续相对槽位 `rel_pos`。
 - **6 个固有骰面（`h_sides_proj [N_H, 6, d]`）**：共享 `_encode_sides`（`EffEncoder` + `side_pos_emb(0..5)` + 石化/耗竭/虚弱可恢复原面 `orig_t/orig_v`，无原面时 `orig_t=-1 -> PAD=0`），经非空掩码 **Mean + Max 双池化**汇入英雄特征；战斗内寸活英雄的当前朝上面 `hero_up_eff` 通过独立 `hero_up_proj` 注入。
-- **特质与 Buff**：`hero_trig_* [N_H, 12, ...]` 经共享 `TriggerEncoder`（Mean + Max 池化）注入。
+- **特质与 Buff**：`hero_trig_* [N_H, max_tr_H, ...]` 经共享 `TriggerEncoder`（动态变长 ragged padding + Mean + Max 池化）注入。
 
 #### C. `MONSTER` Table（`[N_M, ...]`，`NUM_MONSTER_SCALARS = 16`）
 - **离散嵌入**：体型 `mon_size`、纵向槽位 `mon_slot (1..16)`。
@@ -127,4 +127,4 @@ Java 端 `HeadlessGymServer.decomposePersonal` / `decomposeGlobal` / `decomposeM
 1. `pwin_logit`（`0.1 * BCE`）：预测当前局/课程段最终胜率。
 2. `levels_left`（`0.05 * MSE`）：预测剩余可推进关卡比例（`/ 20.0`）。
 3. `non_perma_death`（`0.1 * MSE`）：预测当前战斗结束时的非永死英雄阵亡率。
-4. `side_val_pred`（`0.05 * MSE`）：在有效英雄槽位 `hero_valid_mask`（形状 `[B, max_H, 6]`）上拟合引擎静态骰面估值 `hero_sides_base_val`，加速共享骰面表征 `h_sides_proj` 收敛。
+4. `side_val_pred`（`0.05 * MSE`）：在有效存活英雄的非空骰面掩码 `hero_valid_mask & hero_alive_mask & hero_sides_nonblank`（形状 `[B, max_H, 6]`，排除阵亡英雄与空白/石化/耗竭/已用面）上拟合引擎静态骰面估值 `hero_sides_base_val`，加速共享骰面表征 `h_sides_proj` 收敛。

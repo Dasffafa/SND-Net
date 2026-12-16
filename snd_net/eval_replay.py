@@ -12,8 +12,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from snd_net.env import SNDGymEnv
-from snd_net.model import ModelConfig, SNDEntityTransformer
+from snd_net.env import SNDGymEnv, default_data_dir
+from snd_net.model import ModelConfig, SNDEntityTransformer, load_checkpoint_model
 from snd_net.tokenizer import PHASE_TO_ID, collate_obs, encode_obs
 
 
@@ -620,22 +620,17 @@ def run_replay(args: argparse.Namespace) -> None:
     meta = probe.meta
     probe.close()
 
-    cfg = ModelConfig.cpu_test(meta) if args.preset == "cpu_test" else ModelConfig.rtx4060(meta)
-    model = SNDEntityTransformer(cfg).to(device)
     if args.ckpt:
-        ckpt = torch.load(args.ckpt, map_location=device, weights_only=True)
-        sd = ckpt["model"]
-        if "global_proj.weight" in sd:
-            w_old = sd["global_proj.weight"]
-            w_cur = model.global_proj.weight
-            if w_old.shape[0] == w_cur.shape[0] and w_old.shape[1] < w_cur.shape[1]:
-                padded = torch.zeros_like(w_cur)
-                padded[:, : w_old.shape[1]] = w_old.to(padded.device)
-                sd = dict(sd)
-                sd["global_proj.weight"] = padded
-        missing, unexpected = model.load_state_dict(sd, strict=False)
-        if missing or unexpected:
-            print(f"[eval_replay] load_state_dict(strict=False): missing={len(missing)}, unexpected={len(unexpected)}")
+        model, _ckpt, _cfg = load_checkpoint_model(
+            args.ckpt,
+            device=device,
+            preset=args.preset,
+            meta=meta,
+            allow_partial=args.allow_partial_load,
+        )
+    else:
+        cfg = ModelConfig.cpu_test(meta) if args.preset == "cpu_test" else ModelConfig.rtx4060(meta)
+        model = SNDEntityTransformer(cfg).to(device)
 
     generate_replay_from_model(
         model=model,
@@ -651,8 +646,7 @@ def run_replay(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
-    default_data_dir = r"H:\SND-Net-Data" if os.name == "nt" else "/home/thecatist/SND-Net-Data"
-    data_root = Path(os.environ.get("SND_DATA_DIR", default_data_dir))
+    data_root = default_data_dir()
     p = argparse.ArgumentParser(description="SND-Net Human-Readable Replay & SaveState Exporter")
     p.add_argument("--ckpt", type=str, default="")
     p.add_argument("--preset", choices=["cpu_test", "rtx4060"], default="cpu_test")
@@ -661,6 +655,7 @@ def main() -> None:
     p.add_argument("--max-steps", type=int, default=300)
     p.add_argument("--stochastic", action="store_true")
     p.add_argument("--cpu", action="store_true")
+    p.add_argument("--allow-partial-load", action="store_true")
     p.add_argument("--out", type=str, default=str(data_root / "replays" / "replay_latest.md"))
     args = p.parse_args()
     run_replay(args)

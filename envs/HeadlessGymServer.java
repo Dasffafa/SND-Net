@@ -1591,11 +1591,8 @@ public class HeadlessGymServer {
                     break;
                 }
                 case ITEM_COMBINE: {
-                    ItemCombinePhase.CombineType ct = HeadlessBattleController.getCombineType((ItemCombinePhase) pd.rawPhase);
-                    List<Item> toLose = (ct != null && ctx != null && ctx.getParty() != null)
-                            ? ct.getItemsToLose(new ArrayList<>(ctx.getParty().getItems()))
-                            : new ArrayList<>();
-                    Choosable reward = (ct != null && toLose != null && !toLose.isEmpty()) ? ct.getReward(toLose) : null;
+                    List<Item> toLose = pd.combineToLose;
+                    Choosable reward = pd.combineReward;
                     List<Choosable> gainList = new ArrayList<>();
                     if (reward != null) gainList.add(reward);
                     List<Choosable> loseList = new ArrayList<>();
@@ -1771,9 +1768,9 @@ public class HeadlessGymServer {
                 .append(",\"max_hp\":0")
                 .append(",\"mod_side_mask\":[0,0,0,0,0,0],\"sides\":[]");
         sb.append(",\"traits\":");
-        appendTupleListJson(sb, primTuples, 12);
+        appendTupleListJson(sb, primTuples);
         sb.append(",\"kw\":[");
-        for (int i = 0; i < Math.min(8, kwOrds.size()); i++) {
+        for (int i = 0; i < kwOrds.size(); i++) {
             if (i > 0) sb.append(',');
             sb.append(kwOrds.get(i));
         }
@@ -1830,10 +1827,10 @@ public class HeadlessGymServer {
             }
         }
         sb.append("],\"traits\":");
-        appendTupleListJson(sb, primTuples, 12);
+        appendTupleListJson(sb, primTuples);
         sb.append(",\"kw\":[");
         if (kws != null) {
-            for (int i = 0; i < Math.min(8, kws.size()); i++) {
+            for (int i = 0; i < kws.size(); i++) {
                 if (i > 0) sb.append(',');
                 sb.append(kws.get(i).ordinal());
             }
@@ -2186,7 +2183,7 @@ public class HeadlessGymServer {
 
     public static void appendSideEffJson(StringBuilder sb, EntSideState ss, EntType entType) {
         if (ss == null) {
-            sb.append("{\"t\":0,\"v\":0,\"kw\":[],\"fr\":0,\"tgt\":0,\"orig_t\":-1,\"orig_v\":0,\"val\":0.0}");
+            sb.append("{\"t\":0,\"v\":0,\"kw\":[],\"fr\":0,\"tgt\":0,\"orig_t\":-1,\"orig_v\":0,\"val\":0.0,\"nb\":0}");
             return;
         }
         Eff eff = ss.getCalculatedEffect();
@@ -2206,15 +2203,16 @@ public class HeadlessGymServer {
             }
         }
         if (eff == null) {
-            sb.append("{\"t\":0,\"v\":0,\"kw\":[],\"fr\":0,\"tgt\":0,\"orig_t\":").append(origT).append(",\"orig_v\":").append(origV).append(",\"val\":0.0}");
+            sb.append("{\"t\":0,\"v\":0,\"kw\":[],\"fr\":0,\"tgt\":0,\"orig_t\":").append(origT).append(",\"orig_v\":").append(origV).append(",\"val\":0.0,\"nb\":0}");
             return;
         }
         EffType et = eff.getType();
+        int nonBlank = (!isPetrified && !isExerted && !isSpent && et != EffType.空白) ? 1 : 0;
         int val = (et == EffType.空白 || eff.getValue() == -999) ? 0 : eff.getValue();
         int fr = eff.isFriendly() ? 1 : 0;
         int tgt = eff.getTargetingType() != null ? eff.getTargetingType().ordinal() : 0;
         float baseVal = 0.0f;
-        if (entType != null && !isPetrified && !isExerted && !isSpent && et != EffType.空白) {
+        if (entType != null && nonBlank == 1) {
             try {
                 baseVal = EntSide.getValueFromEffect(eff, 1, entType, true) / 5.0f;
                 if (Float.isNaN(baseVal) || Float.isInfinite(baseVal)) {
@@ -2237,7 +2235,8 @@ public class HeadlessGymServer {
         sb.append(",\"tgt\":").append(tgt);
         sb.append(",\"orig_t\":").append(origT);
         sb.append(",\"orig_v\":").append(origV);
-        sb.append(",\"val\":").append(String.format(java.util.Locale.US, "%.4f", baseVal)).append('}');
+        sb.append(",\"val\":").append(String.format(java.util.Locale.US, "%.4f", baseVal));
+        sb.append(",\"nb\":").append(nonBlank).append('}');
     }
 
     public static void appendEffJson(StringBuilder sb, Eff eff) {
@@ -2369,7 +2368,7 @@ public class HeadlessGymServer {
             List<int[]> out,
             int depth
     ) {
-        if (p == null || depth > 5 || out.size() >= 12) return;
+        if (p == null || depth > 6 || out.size() >= 256) return;
         String pkg = p.getClass().getName();
         if (pkg.contains(".chat.") || pkg.contains(".chatty.") || pkg.contains(".speech.")) return;
         if (p.buff == null && p.skipNetAndIcon() && !(p instanceof AffectSides) && !(p instanceof LinkedPersonal)) {
@@ -2467,14 +2466,14 @@ public class HeadlessGymServer {
             List<AffectSideEffect> effs = as.getEffects();
             if (effs != null && !effs.isEmpty()) {
                 for (AffectSideEffect ase : effs) {
-                    if (out.size() >= 12) break;
+                    if (out.size() >= 256) break;
                     if (ase instanceof FlatBonus) {
                         out.add(makePrimTuple(scope, condVal, 1, cond, sideBits, 2, ((FlatBonus) ase).getSingleBonus(), turns, null, condKw));
                     } else if (ase instanceof AddKeyword) {
                         List<Keyword> kws = ((AddKeyword) ase).getKeywordList();
                         if (kws != null && !kws.isEmpty()) {
                             for (Keyword kw : kws) {
-                                if (out.size() >= 12) break;
+                                if (out.size() >= 256) break;
                                 out.add(makePrimTuple(scope, condVal, 1, cond, sideBits, 4, 1, turns, null, kw));
                             }
                         } else {
@@ -2518,7 +2517,7 @@ public class HeadlessGymServer {
             Eff[] contents = extractContainerEffs(p, PersonalEffContainer.class);
             if (contents != null && contents.length > 0) {
                 for (Eff e : contents) {
-                    if (e != null && out.size() < 12) {
+                    if (e != null && out.size() < 256) {
                         int v = (e.getType() == EffType.空白 || e.getValue() == -999) ? 0 : e.getValue();
                         out.add(makePrimTuple(scope, filterArg, wh, outerCond, 0, 1, v, turns, e, null));
                     }
@@ -2619,7 +2618,7 @@ public class HeadlessGymServer {
             List<int[]> out,
             int depth
     ) {
-        if (g == null || depth > 5 || out.size() >= 16) return;
+        if (g == null || depth > 6 || out.size() >= 256) return;
         String pkg = g.getClass().getName();
         if (pkg.contains(".speech.")) return;
 
@@ -2683,7 +2682,7 @@ public class HeadlessGymServer {
             Eff[] contents = extractContainerEffs(g, GlobalEffContainer.class);
             if (contents != null && contents.length > 0) {
                 for (Eff e : contents) {
-                    if (e != null && out.size() < 16) {
+                    if (e != null && out.size() < 256) {
                         int v = (e.getType() == EffType.空白 || e.getValue() == -999) ? 0 : e.getValue();
                         out.add(makePrimTuple(scope, filterArg, wh, outerCond, 0, 1, v, 0, e, null));
                     }
@@ -2748,7 +2747,7 @@ public class HeadlessGymServer {
     }
 
     public static void decomposeModifier(Modifier m, List<int[]> out) {
-        if (m == null || out.size() >= 16) return;
+        if (m == null || out.size() >= 256) return;
         int fallbackTier = Math.round(m.getModTier());
         List<Global> globals = m.getGlobals();
         if (globals != null && !globals.isEmpty()) {
@@ -2761,10 +2760,10 @@ public class HeadlessGymServer {
         out.add(makePrimTuple(8, 0, 12, 0, 0, 28, fallbackTier, 0, null, null));
     }
 
-    private static void appendTupleListJson(StringBuilder sb, List<int[]> tuples, int maxCount) {
+    private static void appendTupleListJson(StringBuilder sb, List<int[]> tuples) {
         sb.append('[');
         if (tuples != null) {
-            int n = Math.min(maxCount, tuples.size());
+            int n = tuples.size();
             for (int i = 0; i < n; i++) {
                 if (i > 0) sb.append(',');
                 int[] t = tuples.get(i);
@@ -2784,10 +2783,9 @@ public class HeadlessGymServer {
         if (personals != null) {
             for (Personal p : personals) {
                 decomposePersonal(p, 1, 0, 0, 0, 0, tuples, 0);
-                if (tuples.size() >= 12) break;
             }
         }
-        appendTupleListJson(sb, tuples, 12);
+        appendTupleListJson(sb, tuples);
     }
 
     public static void appendModifiersJson(StringBuilder sb, List<Modifier> mods) {
@@ -2795,10 +2793,9 @@ public class HeadlessGymServer {
         if (mods != null) {
             for (Modifier m : mods) {
                 decomposeModifier(m, tuples);
-                if (tuples.size() >= 16) break;
             }
         }
-        appendTupleListJson(sb, tuples, 16);
+        appendTupleListJson(sb, tuples);
     }
 
     private static Snapshot simulateFutureFromPresent(Snapshot basePresent, FightLog fl) {
@@ -3338,10 +3335,10 @@ public class HeadlessGymServer {
         sb.append(']');
 
         sb.append(",\"traits\":");
-        appendTupleListJson(sb, primTuples, 12);
+        appendTupleListJson(sb, primTuples);
 
         sb.append(",\"kw\":[");
-        for (int i = 0; i < Math.min(8, kwOrds.size()); i++) {
+        for (int i = 0; i < kwOrds.size(); i++) {
             if (i > 0) sb.append(',');
             sb.append(kwOrds.get(i));
         }

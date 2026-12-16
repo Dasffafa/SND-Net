@@ -11,6 +11,16 @@ from typing import Any
 
 DEFAULT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SND_DIR = Path(os.environ.get("SND_GAME_DIR", "/home/thecatist/thecatist/snd"))
+
+
+def default_data_dir() -> Path:
+    """Return portable data root for checkpoints, replays, logs, and evals."""
+    env_dir = os.environ.get("SND_DATA_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir)
+    if os.name == "nt":
+        return Path(r"H:\SND-Net-Data")
+    return Path.home() / "SND-Net-Data"
 # 每个无头 JVM 的堆上限；默认堆为物理内存 1/4，6~8 个进程会耗尽 Windows 提交内存
 JAVA_MAX_HEAP = os.environ.get("SND_JAVA_MAX_HEAP", "1g")
 

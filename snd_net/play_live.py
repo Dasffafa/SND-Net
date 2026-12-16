@@ -14,7 +14,7 @@ import torch.nn.functional as F
 
 from snd_net.env import _default_java_bin
 from snd_net.eval_replay import describe_action_from_obs
-from snd_net.model import ModelConfig, SNDEntityTransformer
+from snd_net.model import load_checkpoint_model
 from snd_net.tokenizer import PHASE_TO_ID, collate_obs, encode_obs
 
 
@@ -69,14 +69,13 @@ def run_live(args: argparse.Namespace) -> None:
             "kw_specs": hello.get("kw_specs", []),
         }
 
-        cfg = ModelConfig.cpu_test(meta) if args.preset == "cpu_test" else ModelConfig.rtx4060(meta)
-        model = SNDEntityTransformer(cfg).to(device)
-        if not Path(args.ckpt).exists():
-            raise FileNotFoundError(
-                f"checkpoint not found: {args.ckpt}; pass the actual path via --ckpt"
-            )
-        ckpt = torch.load(args.ckpt, map_location=device, weights_only=True)
-        model.load_state_dict(ckpt["model"])
+        model, ckpt, _cfg = load_checkpoint_model(
+            args.ckpt,
+            device=device,
+            preset=args.preset,
+            meta=meta,
+            allow_partial=args.allow_partial_load,
+        )
         print(f"[LivePlay] Loaded checkpoint: {args.ckpt} (update={ckpt.get('update', '?')})")
         model.eval()
 
@@ -132,6 +131,7 @@ def main() -> None:
     p.add_argument("--delay", type=int, default=700, help="每步操作节奏(毫秒)")
     p.add_argument("--snd-dir", type=str, default="")
     p.add_argument("--cpu", action="store_true")
+    p.add_argument("--allow-partial-load", action="store_true")
     args = p.parse_args()
     run_live(args)
 

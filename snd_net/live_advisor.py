@@ -27,14 +27,13 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
-from snd_net.env import _default_java_bin
-from snd_net.model import ModelConfig, SNDEntityTransformer
+from snd_net.env import _default_java_bin, default_data_dir
+from snd_net.model import SNDEntityTransformer, load_checkpoint_model
 from snd_net.tokenizer import PHASE_TO_ID, collate_obs, encode_obs
 
 
 DEFAULT_ROOT = Path(__file__).resolve().parent.parent
-_DEFAULT_DATA_STR = r"H:\SND-Net-Data" if os.name == "nt" else "/home/thecatist/SND-Net-Data"
-DEFAULT_DATA_ROOT = Path(os.environ.get("SND_DATA_DIR", _DEFAULT_DATA_STR))
+DEFAULT_DATA_ROOT = default_data_dir()
 SIDE_POS_NAMES = ("顶面", "下面", "左面", "右面", "中面", "最右面")
 ACT_KIND_NAMES = {
     0: "USE_DIE",
@@ -67,44 +66,15 @@ def load_model_compat(
     meta: dict[str, Any],
     preset: str,
     device: torch.device,
+    allow_partial: bool = False,
 ) -> tuple[SNDEntityTransformer, dict[str, Any]]:
-    ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
-    sd = dict(ckpt["model"] if "model" in ckpt else ckpt["model_state"])
-    raw_cfg = ckpt.get("cfg") if isinstance(ckpt.get("cfg"), dict) else (ckpt.get("config") if isinstance(ckpt.get("config"), dict) else None)
-    if raw_cfg:
-        valid_fields = {f.name for f in ModelConfig.__dataclass_fields__.values()}
-        filtered = {k: v for k, v in raw_cfg.items() if k in valid_fields}
-        if "kw_specs" in filtered and isinstance(filtered["kw_specs"], list):
-            filtered["kw_specs"] = tuple(tuple(int(x) for x in r) for r in filtered["kw_specs"])
-        cfg = ModelConfig(**filtered)
-    else:
-        cfg = ModelConfig.cpu_test(meta) if preset == "cpu_test" else ModelConfig.rtx4060(meta)
-        if "global_proj.weight" in sd:
-            cfg.d_model = int(sd["global_proj.weight"].shape[0])
-            cfg.n_heads = next((heads for heads in (6, 4, 8, 2, 1) if cfg.d_model % heads == 0), 1)
-            cfg.d_ff = int(sd.get("blocks.0.ff.0.weight", torch.empty(768, cfg.d_model)).shape[0])
-            cfg.n_layers = sum(1 for key in sd if key.startswith("blocks.") and key.endswith(".norm1.weight"))
-            cfg.num_eff_types = int(sd.get("eff_enc.eff_emb.weight", torch.empty(cfg.num_eff_types, 0)).shape[0])
-            kw_w = sd.get("eff_enc.kw_res_emb.weight", sd.get("eff_enc.kw_emb.weight", torch.empty(cfg.num_keywords, 0)))
-            cfg.num_keywords = int(kw_w.shape[0])
-            cfg.num_hero_cols = int(sd.get("col_emb.weight", torch.empty(cfg.num_hero_cols, 0)).shape[0])
-            cfg.num_ent_sizes = int(sd.get("size_emb.weight", torch.empty(cfg.num_ent_sizes, 0)).shape[0])
-
-    model = SNDEntityTransformer(cfg).to(device)
-
-    # 兼容早期 13 维 global_proj 权重 -> 14 维
-    gp_key = "global_proj.weight"
-    if gp_key in sd and sd[gp_key].shape != model.global_proj.weight.shape:
-        old_w = sd[gp_key]
-        new_w = torch.zeros_like(model.global_proj.weight)
-        rows = min(old_w.shape[0], new_w.shape[0])
-        cols = min(old_w.shape[1], new_w.shape[1])
-        new_w[:rows, :cols] = old_w[:rows, :cols]
-        sd[gp_key] = new_w
-
-    missing, unexpected = model.load_state_dict(sd, strict=False)
-    if missing or unexpected:
-        print(f"[LiveAdvisor] load_state_dict(strict=False): missing={len(missing)}, unexpected={len(unexpected)}")
+    model, ckpt, _cfg = load_checkpoint_model(
+        ckpt_path,
+        device=device,
+        preset=preset,
+        meta=meta,
+        allow_partial=allow_partial,
+    )
     model.eval()
     return model, ckpt
 
@@ -380,7 +350,7 @@ def run_advisor(args: argparse.Namespace) -> None:
             "kw_specs": hello.get("kw_specs", []),
         }
 
-        model, ckpt = load_model_compat(ckpt_path, meta, args.preset, device)
+        model, ckpt = load_model_compat(ckpt_path, meta, args.preset, device, allow_partial=args.allow_partial_load)
         upd = ckpt.get("update", "?")
         alpha_val = float(model.item_prior_alpha.item())
         print(f"[LiveAdvisor] 模型就绪: update={upd}, item_prior_alpha={alpha_val:.4f}")
@@ -793,6 +763,7 @@ def main() -> None:
     p.add_argument("--save-log", action="store_true", help="可选：额外将原始 JSONL 落盘到 logs/")
     p.add_argument("--auto", action="store_true", help="启动即开启 AI 自动接管（游戏内按 F9 可随时切换）")
     p.add_argument("--no-window", action="store_true", help="不弹出外置 tkinter 建议窗口，仅在终端输出")
+    p.add_argument("--allow-partial-load", action="store_true", help="允许不完全匹配权重加载")
     args = p.parse_args()
     run_advisor(args)
 

@@ -17,7 +17,9 @@ Key architectural principles:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
+from pathlib import Path
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -735,3 +737,76 @@ class SNDEntityTransformer(nn.Module):
             "non_perma_death": torch.sigmoid(self.non_perma_death_head(g_out).squeeze(-1)),
             "side_val_pred": self.side_val_aux_head(h_sides_proj).squeeze(-1),
         }
+
+
+def load_checkpoint_model(
+    ckpt_path: str | Path,
+    device: torch.device,
+    preset: str = "rtx4060",
+    meta: dict[str, Any] | None = None,
+    allow_partial: bool = False,
+) -> tuple[SNDEntityTransformer, dict[str, Any], ModelConfig]:
+    """Unified checkpoint loader: prefers ckpt['cfg'], enforces strict=True by default."""
+    path = Path(ckpt_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"Checkpoint not found: {path}")
+
+    try:
+        ckpt = torch.load(path, map_location=device, weights_only=True)
+    except Exception:
+        ckpt = torch.load(path, map_location=device, weights_only=False)
+
+    sd_raw = ckpt.get("model") if "model" in ckpt else ckpt.get("model_state")
+    if sd_raw is None:
+        raise KeyError(f"Checkpoint {path} contains neither 'model' nor 'model_state'")
+    sd = dict(sd_raw)
+
+    is_current_arch = ("trig_enc.prim_proj.weight" in sd) and ("eff_enc.kw_res_emb.weight" in sd)
+    if not is_current_arch and not allow_partial:
+        raise RuntimeError(
+            f"Checkpoint {path} uses a legacy incompatible architecture "
+            "(missing trig_enc / kw_res_emb). Train a fresh model or pass allow_partial=True."
+        )
+
+    raw_cfg = ckpt.get("cfg") if isinstance(ckpt.get("cfg"), dict) else (
+        ckpt.get("config") if isinstance(ckpt.get("config"), dict) else None
+    )
+    if raw_cfg is not None:
+        valid_fields = {f.name for f in fields(ModelConfig)}
+        filtered = {k: v for k, v in raw_cfg.items() if k in valid_fields}
+        if "kw_specs" in filtered and isinstance(filtered["kw_specs"], list):
+            filtered["kw_specs"] = tuple(tuple(int(x) for x in r) for r in filtered["kw_specs"])
+        cfg = ModelConfig(**filtered)
+    else:
+        cfg = ModelConfig.cpu_test(meta) if preset == "cpu_test" else ModelConfig.rtx4060(meta)
+        if "global_proj.weight" in sd:
+            cfg.d_model = int(sd["global_proj.weight"].shape[0])
+            cfg.n_heads = next((h for h in (6, 4, 8, 2, 1) if cfg.d_model % h == 0), 1)
+            if "blocks.0.ff.0.weight" in sd:
+                cfg.d_ff = int(sd["blocks.0.ff.0.weight"].shape[0])
+            n_l = sum(1 for k in sd if k.startswith("blocks.") and k.endswith(".norm1.weight"))
+            if n_l > 0:
+                cfg.n_layers = n_l
+        if "eff_enc.eff_emb.weight" in sd:
+            cfg.num_eff_types = int(sd["eff_enc.eff_emb.weight"].shape[0])
+        if "eff_enc.kw_res_emb.weight" in sd:
+            cfg.num_keywords = int(sd["eff_enc.kw_res_emb.weight"].shape[0])
+        elif "eff_enc.kw_emb.weight" in sd:
+            cfg.num_keywords = int(sd["eff_enc.kw_emb.weight"].shape[0])
+        if "col_emb.weight" in sd:
+            cfg.num_hero_cols = int(sd["col_emb.weight"].shape[0])
+        if "size_emb.weight" in sd:
+            cfg.num_ent_sizes = int(sd["size_emb.weight"].shape[0])
+
+    model = SNDEntityTransformer(cfg).to(device)
+    if allow_partial:
+        missing, unexpected = model.load_state_dict(sd, strict=False)
+        if missing or unexpected:
+            print(
+                f"[load_checkpoint_model] Partial load {path}: "
+                f"missing={len(missing)}, unexpected={len(unexpected)}",
+                flush=True,
+            )
+    else:
+        model.load_state_dict(sd, strict=True)
+    return model, ckpt, cfg

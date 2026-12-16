@@ -52,13 +52,16 @@ import com.tann.dice.gameplay.modifier.Modifier;
 import com.tann.dice.gameplay.modifier.ModifierLib;
 import com.tann.dice.gameplay.phase.Phase;
 import com.tann.dice.gameplay.phase.endPhase.runEnd.RunEndPhase;
+import com.tann.dice.gameplay.phase.levelEndPhase.LevelEndPhase;
 import com.tann.dice.gameplay.phase.levelEndPhase.rewardPhase.decisionPhase.challenge.ChallengePhase;
 import com.tann.dice.gameplay.phase.levelEndPhase.rewardPhase.decisionPhase.challenge.ChallengeReward;
 import com.tann.dice.gameplay.phase.levelEndPhase.rewardPhase.decisionPhase.challenge.ChallengeType;
 import com.tann.dice.gameplay.phase.levelEndPhase.rewardPhase.decisionPhase.choice.ChoicePhase;
+import com.tann.dice.gameplay.phase.levelEndPhase.rewardPhase.decisionPhase.choice.ChoiceType;
 import com.tann.dice.gameplay.phase.levelEndPhase.rewardPhase.decisionPhase.choice.choosable.Choosable;
 import com.tann.dice.gameplay.phase.levelEndPhase.rewardPhase.decisionPhase.choice.choosable.ChoosableUtils;
 import com.tann.dice.gameplay.phase.levelEndPhase.rewardPhase.decisionPhase.choice.choosable.special.LevelupHeroChoosable;
+import com.tann.dice.gameplay.phase.levelEndPhase.rewardPhase.decisionPhase.choice.choosable.special.SkipChoosable;
 import com.tann.dice.gameplay.phase.levelEndPhase.rewardPhase.decisionPhase.meta.TransformPhase;
 import com.tann.dice.gameplay.phase.levelEndPhase.rewardPhase.decisionPhase.misc.HeroChangePhase;
 import com.tann.dice.gameplay.phase.levelEndPhase.rewardPhase.decisionPhase.misc.ItemCombinePhase;
@@ -132,6 +135,61 @@ public class HeadlessBattleController {
     private static boolean initialized = false;
     private static HeadlessApplication app;
 
+    // Fail-fast reflection handles verified at class load time so field renames never fail silently
+    private static final Field CHOICE_TYPE_FIELD;
+    private static final Field CHOICE_STYLE_FIELD;
+    private static final Field CHOICE_VAL_FIELD;
+    private static final Field TRADE_GAIN_FIELD;
+    private static final Field CHALLENGE_REWARD_FIELD;
+    private static final Field COMBINE_TYPE_FIELD;
+    private static final Field SWAP_A_FIELD;
+    private static final Field SWAP_B_FIELD;
+    private static final Field HERO_CHANGE_INDEX_FIELD;
+    private static final Field HERO_CHANGE_TYPE_FIELD;
+
+    static {
+        try {
+            CHOICE_TYPE_FIELD = ChoicePhase.class.getDeclaredField("choiceType");
+            CHOICE_TYPE_FIELD.setAccessible(true);
+            CHOICE_STYLE_FIELD = ChoiceType.class.getDeclaredField("cs");
+            CHOICE_STYLE_FIELD.setAccessible(true);
+            CHOICE_VAL_FIELD = ChoiceType.class.getDeclaredField("v");
+            CHOICE_VAL_FIELD.setAccessible(true);
+            TRADE_GAIN_FIELD = TradePhase.class.getDeclaredField("gain");
+            TRADE_GAIN_FIELD.setAccessible(true);
+            CHALLENGE_REWARD_FIELD = ChallengePhase.class.getDeclaredField("challengeReward");
+            CHALLENGE_REWARD_FIELD.setAccessible(true);
+            COMBINE_TYPE_FIELD = ItemCombinePhase.class.getDeclaredField("combineType");
+            COMBINE_TYPE_FIELD.setAccessible(true);
+            SWAP_A_FIELD = PositionSwapPhase.class.getDeclaredField("swapA");
+            SWAP_A_FIELD.setAccessible(true);
+            SWAP_B_FIELD = PositionSwapPhase.class.getDeclaredField("swapB");
+            SWAP_B_FIELD.setAccessible(true);
+            HERO_CHANGE_INDEX_FIELD = HeroChangePhase.class.getDeclaredField("index");
+            HERO_CHANGE_INDEX_FIELD.setAccessible(true);
+            HERO_CHANGE_TYPE_FIELD = HeroChangePhase.class.getDeclaredField("type");
+            HERO_CHANGE_TYPE_FIELD.setAccessible(true);
+        } catch (NoSuchFieldException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
+    public static boolean isSkipChoosable(Choosable c) {
+        return c == null
+                || c instanceof SkipChoosable
+                || ChoosableUtils.isMeta(c)
+                || c == ModifierLib.byName("跳过")
+                || c == ModifierLib.byName("skip");
+    }
+
+    /** Exact bytecode parity with {@link ChoiceType#checkValid(boolean)} for PointBuy. */
+    public static boolean isValidPointBuySum(int sum, int v, boolean nonEmpty) {
+        if (!nonEmpty) return false;
+        if (v > 0 && (float) sum < (float) v * 0.7f) return false;
+        if (v < 0 && (float) sum < (float) v * 1.5f) return false;
+        return sum <= v;
+    }
+
     public static class PendingDecision {
         public enum Kind {
             CHOICE,
@@ -147,12 +205,27 @@ public class HeadlessBattleController {
         public final String choiceStyle; // Number, UpToNumber, PointBuy, Optional
         public final int targetValue;    // count k or PointBuy budget v
         public final Set<Integer> chosenIndices = new HashSet<>();
+        public final List<Item> combineToLose;
+        public final Choosable combineReward;
 
         public PendingDecision(Kind kind, Phase rawPhase, String choiceStyle, int targetValue) {
+            this(kind, rawPhase, choiceStyle, targetValue, null, null);
+        }
+
+        public PendingDecision(
+                Kind kind,
+                Phase rawPhase,
+                String choiceStyle,
+                int targetValue,
+                List<Item> combineToLose,
+                Choosable combineReward
+        ) {
             this.kind = kind;
             this.rawPhase = rawPhase;
             this.choiceStyle = choiceStyle != null ? choiceStyle : "Number";
             this.targetValue = targetValue;
+            this.combineToLose = combineToLose;
+            this.combineReward = combineReward;
         }
 
         public int currentChosenTierSum() {
@@ -173,27 +246,70 @@ public class HeadlessBattleController {
                 return true;
             }
             if ("PointBuy".equals(choiceStyle)) {
-                if (chosenIndices.isEmpty()) return false;
-                int sum = currentChosenTierSum();
-                if (targetValue >= 0) {
-                    return sum >= Math.round(0.7f * targetValue) && sum <= targetValue;
-                } else {
-                    return sum <= Math.round(0.7f * targetValue) && sum >= Math.round(1.5f * targetValue);
-                }
+                return isValidPointBuySum(currentChosenTierSum(), targetValue, !chosenIndices.isEmpty());
             }
             return false;
+        }
+
+        /**
+         * Subset-sum reachability DP so sequential PointBuy picking never enters a dead-end
+         * combination from which {@link ChoiceType#checkValid(boolean)} is unreachable.
+         */
+        private boolean canReachValidPointBuyWith(int candidateIdx, Choosable candidate) {
+            if (!(rawPhase instanceof ChoicePhase)) return false;
+            List<Choosable> opts = ((ChoicePhase) rawPhase).getOptions();
+            if (opts == null) return false;
+            int baseSum = currentChosenTierSum() + candidate.getTier();
+            if (targetValue >= 0) {
+                if (candidate.getTier() <= 0 || baseSum > targetValue) return false;
+                if (isValidPointBuySum(baseSum, targetValue, true)) return true;
+                int maxCap = Math.max(0, targetValue - baseSum);
+                boolean[] dp = new boolean[maxCap + 1];
+                dp[0] = true;
+                for (int i = 0; i < opts.size(); i++) {
+                    if (i == candidateIdx || chosenIndices.contains(i)) continue;
+                    Choosable other = opts.get(i);
+                    if (other == null || ChoosableUtils.isMissingno(other)) continue;
+                    int w = other.getTier();
+                    if (w <= 0 || w > maxCap) continue;
+                    for (int s = maxCap; s >= w; s--) {
+                        if (dp[s - w]) dp[s] = true;
+                    }
+                }
+                for (int s = 0; s <= maxCap; s++) {
+                    if (dp[s] && isValidPointBuySum(baseSum + s, targetValue, true)) return true;
+                }
+                return false;
+            } else {
+                int minFloor = (int) Math.ceil(targetValue * 1.5f);
+                if (candidate.getTier() >= 0 || baseSum < minFloor) return false;
+                if (isValidPointBuySum(baseSum, targetValue, true)) return true;
+                // Remaining needed decrease (in positive magnitude)
+                int maxDrop = Math.max(0, baseSum - minFloor);
+                boolean[] dp = new boolean[maxDrop + 1];
+                dp[0] = true;
+                for (int i = 0; i < opts.size(); i++) {
+                    if (i == candidateIdx || chosenIndices.contains(i)) continue;
+                    Choosable other = opts.get(i);
+                    if (other == null || ChoosableUtils.isMissingno(other)) continue;
+                    int drop = -other.getTier();
+                    if (drop <= 0 || drop > maxDrop) continue;
+                    for (int s = maxDrop; s >= drop; s--) {
+                        if (dp[s - drop]) dp[s] = true;
+                    }
+                }
+                for (int s = 0; s <= maxDrop; s++) {
+                    if (dp[s] && isValidPointBuySum(baseSum - s, targetValue, true)) return true;
+                }
+                return false;
+            }
         }
 
         public boolean canPickOption(int idx, Choosable c) {
             if (chosenIndices.contains(idx)) return false;
             if (c == null || ChoosableUtils.isMissingno(c)) return false;
             if ("PointBuy".equals(choiceStyle)) {
-                int nextSum = currentChosenTierSum() + c.getTier();
-                if (targetValue >= 0) {
-                    return c.getTier() > 0 && nextSum <= targetValue;
-                } else {
-                    return c.getTier() < 0 && nextSum >= Math.round(1.5f * targetValue);
-                }
+                return canReachValidPointBuyWith(idx, c);
             }
             return true;
         }
@@ -775,8 +891,11 @@ public class HeadlessBattleController {
                     }
                 }
             }
-            if (pd.canConfirmNow() || acts.isEmpty()) {
-                acts.add(-20); // Confirm multi-pick / PointBuy
+            if (pd.canConfirmNow()) {
+                acts.add(-20); // Confirm valid multi-pick / PointBuy
+            } else if (acts.isEmpty() && pd.chosenIndices.isEmpty()) {
+                // Only if the raw phase itself was constructed with zero feasible options
+                acts.add(-20);
             }
             return acts;
         }
@@ -824,7 +943,7 @@ public class HeadlessBattleController {
                     Choosable first = null;
                     for (int i = 0; i < opts.size(); i++) {
                         Choosable c = opts.get(i);
-                        if (c != null && !"skip".equals(c.getName())) {
+                        if (c != null && !isSkipChoosable(c)) {
                             c.onChoose(ctx, i);
                             if (first == null) first = c;
                         }
@@ -888,90 +1007,77 @@ public class HeadlessBattleController {
     public static List<Choosable> getTradePhaseGain(Phase p) {
         if (!(p instanceof TradePhase)) return new ArrayList<>();
         try {
-            Field f = TradePhase.class.getDeclaredField("gain");
-            f.setAccessible(true);
-            Object v = f.get(p);
-            if (v instanceof List<?>) {
-                return (List<Choosable>) v;
-            }
-        } catch (Exception ignored) {
+            Object v = TRADE_GAIN_FIELD.get(p);
+            return (v instanceof List<?>) ? (List<Choosable>) v : new ArrayList<>();
+        } catch (IllegalAccessException e) {
+            throw new RuntimeException(e);
         }
-        return new ArrayList<>();
     }
 
     public static ChallengeReward getChallengeReward(ChallengePhase cp) {
         if (cp == null) return null;
         try {
-            Field f = ChallengePhase.class.getDeclaredField("challengeReward");
-            f.setAccessible(true);
-            return (ChallengeReward) f.get(cp);
-        } catch (Exception ignored) {
-            return null;
+            return (ChallengeReward) CHALLENGE_REWARD_FIELD.get(cp);
+        } catch (IllegalAccessException e) {
+            throw new RuntimeException(e);
         }
     }
 
     public static ItemCombinePhase.CombineType getCombineType(ItemCombinePhase icp) {
         if (icp == null) return null;
         try {
-            Field f = ItemCombinePhase.class.getDeclaredField("combineType");
-            f.setAccessible(true);
-            return (ItemCombinePhase.CombineType) f.get(icp);
-        } catch (Exception ignored) {
-            return null;
+            return (ItemCombinePhase.CombineType) COMBINE_TYPE_FIELD.get(icp);
+        } catch (IllegalAccessException e) {
+            throw new RuntimeException(e);
         }
     }
 
     public static int[] getPositionSwapIndices(PositionSwapPhase psp) {
         if (psp == null) return new int[]{-1, -1};
         try {
-            Field fa = PositionSwapPhase.class.getDeclaredField("swapA");
-            Field fb = PositionSwapPhase.class.getDeclaredField("swapB");
-            fa.setAccessible(true);
-            fb.setAccessible(true);
-            return new int[]{fa.getInt(psp), fb.getInt(psp)};
-        } catch (Exception ignored) {
-            return new int[]{-1, -1};
+            return new int[]{SWAP_A_FIELD.getInt(psp), SWAP_B_FIELD.getInt(psp)};
+        } catch (IllegalAccessException e) {
+            throw new RuntimeException(e);
         }
     }
 
     public static int getHeroChangeIndex(HeroChangePhase hcp) {
         if (hcp == null) return -1;
         try {
-            Field f = HeroChangePhase.class.getDeclaredField("index");
-            f.setAccessible(true);
-            return f.getInt(hcp);
-        } catch (Exception ignored) {
-            return -1;
+            return HERO_CHANGE_INDEX_FIELD.getInt(hcp);
+        } catch (IllegalAccessException e) {
+            throw new RuntimeException(e);
         }
     }
 
     public static HeroChangePhase.HeroRerollType getHeroChangeType(HeroChangePhase hcp) {
         if (hcp == null) return null;
         try {
-            Field f = HeroChangePhase.class.getDeclaredField("type");
-            f.setAccessible(true);
-            return (HeroChangePhase.HeroRerollType) f.get(hcp);
-        } catch (Exception ignored) {
-            return null;
+            return (HeroChangePhase.HeroRerollType) HERO_CHANGE_TYPE_FIELD.get(hcp);
+        } catch (IllegalAccessException e) {
+            throw new RuntimeException(e);
         }
     }
 
     private void executeEventPhase(PendingDecision pd, boolean accept) {
         if (ctx == null || pd == null) return;
-        try {
-            switch (pd.kind) {
-                case TRADE: {
-                    List<Choosable> gain = getTradePhaseGain(pd.rawPhase);
-                    if (accept && !gain.isEmpty()) {
-                        ChoosableUtils.checkedOnChoose(gain, ctx, "trade");
-                    }
-                    break;
+        switch (pd.kind) {
+            case TRADE: {
+                List<Choosable> gain = getTradePhaseGain(pd.rawPhase);
+                if (accept && !gain.isEmpty()) {
+                    ChoosableUtils.checkedOnChoose(gain, ctx, "trade");
                 }
-                case CHALLENGE: {
-                    ChallengePhase cp = (ChallengePhase) pd.rawPhase;
-                    ChallengeType ct = cp.getChallengeType();
-                    ChallengeReward cr = getChallengeReward(cp);
-                    if (accept) {
+                break;
+            }
+            case CHALLENGE: {
+                ChallengePhase cp = (ChallengePhase) pd.rawPhase;
+                ChallengeType ct = cp.getChallengeType();
+                ChallengeReward cr = getChallengeReward(cp);
+                if (accept) {
+                    if (fl != null) {
+                        if (ct != null) ct.activate(fl);
+                        if (cr != null) cr.activate(fl);
+                    } else {
                         if (ct != null && ctx.getCurrentLevel() != null) {
                             List<MonsterType> extra = ct.getMonsterTypes();
                             if (extra != null) {
@@ -979,99 +1085,95 @@ public class HeadlessBattleController {
                             }
                         }
                         if (cr != null && cr.getRewards() != null) {
-                            ChoosableUtils.checkedOnChoose(cr.getRewards(), ctx, "challenge");
+                            ChoosableUtils.checkedOnChoose(cr.getRewards(), ctx, "trying to fight reward");
+                            ctx.setCheckedItems(false);
                         }
+                    }
+                    if (ctx.getStatsManager() != null) {
+                        ctx.getStatsManager().onChallenge(true);
+                    }
+                } else {
+                    if (fl != null && cr != null) {
+                        cr.reject(fl);
                     } else if (cr != null && cr.getRewards() != null) {
                         for (Choosable c : cr.getRewards()) {
                             if (c != null) c.onReject(ctx);
                         }
                     }
-                    break;
-                }
-                case ITEM_COMBINE: {
-                    if (!accept) break;
-                    ItemCombinePhase.CombineType ct = getCombineType((ItemCombinePhase) pd.rawPhase);
-                    if (ct == null || ctx.getParty() == null) break;
-                    List<Item> allItems = new ArrayList<>(ctx.getParty().getItems());
-                    List<Item> toLose = ct.getItemsToLose(allItems);
-                    if (toLose == null || toLose.isEmpty()) break;
-                    Choosable reward = ct.getReward(toLose);
-                    for (Item lost : toLose) {
-                        ctx.getParty().removeItem(lost);
-                        for (Hero h : ctx.getParty().getHeroes()) {
-                            h.removeItem(lost);
-                            h.getBlankState();
-                        }
+                    if (ctx.getStatsManager() != null) {
+                        ctx.getStatsManager().onChallenge(false);
                     }
-                    if (reward != null) {
-                        reward.onChoose(ctx, 0);
-                    }
-                    break;
                 }
-                case POSITION_SWAP: {
-                    if (!accept || ctx.getParty() == null) break;
-                    int[] ab = getPositionSwapIndices((PositionSwapPhase) pd.rawPhase);
-                    int n = ctx.getParty().getHeroes().size();
-                    if (ab[0] >= 0 && ab[0] < n && ab[1] >= 0 && ab[1] < n && ab[0] != ab[1]) {
-                        ctx.getParty().swapHeroes(ctx, ab[0], ab[1]);
-                    }
-                    break;
-                }
-                case HERO_CHANGE: {
-                    if (!accept || ctx.getParty() == null) break;
-                    HeroChangePhase hcp = (HeroChangePhase) pd.rawPhase;
-                    int hIdx = getHeroChangeIndex(hcp);
-                    List<Hero> heroes = ctx.getParty().getHeroes();
-                    if (hIdx >= 0 && hIdx < heroes.size()) {
-                        Hero h = heroes.get(hIdx);
-                        HeroChangePhase.HeroRerollType rType = getHeroChangeType(hcp);
-                        HeroType newType = null;
-                        if (rType == HeroChangePhase.HeroRerollType.GENERATED) {
-                            newType = com.tann.dice.gameplay.content.gen.pipe.entity.hero.generate.PipeHeroGenerated.generate(
-                                    h.getHeroCol(), h.getLevel());
-                        } else {
-                            List<HeroType> cands = new ArrayList<>(
-                                    com.tann.dice.gameplay.content.ent.type.lib.HeroTypeUtils.getFilteredTypes(
-                                            h.getHeroCol(), h.getLevel(), false));
-                            com.tann.dice.gameplay.content.ent.type.lib.HeroTypeUtils.globalAffect(
-                                    cands, ctx.getModifierGlobalsIncludingLinked(), h.getHeroCol(), h.getLevel());
-                            @SuppressWarnings("unchecked")
-                            List<HeroType> picked = com.tann.dice.util.Tann.getSelectiveRandom(
-                                    cands,
-                                    1,
-                                    com.tann.dice.gameplay.content.gen.pipe.entity.hero.PipeHero.getMissingno(),
-                                    new ArrayList<>(),
-                                    java.util.Collections.singletonList(h.getHeroType()));
-                            if (picked != null && !picked.isEmpty()) {
-                                newType = picked.get(0);
-                            } else {
-                                newType = com.tann.dice.gameplay.content.gen.pipe.entity.hero.generate.PipeHeroGenerated.generate(
-                                        h.getHeroCol(), h.getLevel() + 1);
-                            }
-                        }
-                        if (newType != null && !newType.isMissingno()) {
-                            List<Item> oldItems = new ArrayList<>(h.getItems());
-                            for (Item it : oldItems) {
-                                h.removeItem(it);
-                                ctx.getParty().addItem(it);
-                            }
-                            h.levelUpTo(newType, ctx);
-                            for (Item it : oldItems) {
-                                if (it.canEquip(h) && h.getItems().size() < h.getNumberItemSlots()) {
-                                    h.addItem(it, h.getItems().size());
-                                    ctx.getParty().removeItem(it);
-                                }
-                            }
-                            h.getBlankState();
-                        }
-                    }
-                    break;
-                }
-                default:
-                    break;
+                break;
             }
-        } catch (Exception e) {
-            System.err.println("[HeadlessBattleController] executeEventPhase error: " + e.getMessage());
+            case ITEM_COMBINE: {
+                if (!accept || ctx.getParty() == null) break;
+                List<Item> toLose = pd.combineToLose;
+                Choosable reward = pd.combineReward;
+                if (toLose == null || toLose.isEmpty()) break;
+                for (Item lost : toLose) {
+                    ctx.getParty().discardItem(lost);
+                }
+                if (reward != null) {
+                    reward.onChoose(ctx, 0);
+                }
+                break;
+            }
+            case POSITION_SWAP: {
+                if (!accept || ctx.getParty() == null) break;
+                int[] ab = getPositionSwapIndices((PositionSwapPhase) pd.rawPhase);
+                int n = ctx.getParty().getHeroes().size();
+                if (ab[0] >= 0 && ab[0] < n && ab[1] >= 0 && ab[1] < n && ab[0] != ab[1]) {
+                    ctx.getParty().swapHeroes(ctx, ab[0], ab[1]);
+                    if (fl != null) {
+                        fl.resetDueToFiddling();
+                    }
+                }
+                break;
+            }
+            case HERO_CHANGE: {
+                if (!accept || ctx.getParty() == null) break;
+                HeroChangePhase hcp = (HeroChangePhase) pd.rawPhase;
+                int hIdx = getHeroChangeIndex(hcp);
+                List<Hero> heroes = ctx.getParty().getHeroes();
+                if (hIdx >= 0 && hIdx < heroes.size()) {
+                    Hero h = heroes.get(hIdx);
+                    HeroChangePhase.HeroRerollType rType = getHeroChangeType(hcp);
+                    HeroType newType;
+                    if (rType == HeroChangePhase.HeroRerollType.GENERATED) {
+                        newType = com.tann.dice.gameplay.content.gen.pipe.entity.hero.generate.PipeHeroGenerated.generate(
+                                h.getHeroCol(), h.getLevel());
+                    } else {
+                        List<HeroType> cands = new ArrayList<>(
+                                com.tann.dice.gameplay.content.ent.type.lib.HeroTypeUtils.getFilteredTypes(
+                                        h.getHeroCol(), h.getLevel(), false));
+                        com.tann.dice.gameplay.content.ent.type.lib.HeroTypeUtils.globalAffect(
+                                cands, ctx.getModifierGlobalsIncludingLinked(), h.getHeroCol(), h.getLevel());
+                        @SuppressWarnings("unchecked")
+                        List<HeroType> picked = com.tann.dice.util.Tann.getSelectiveRandom(
+                                cands,
+                                1,
+                                com.tann.dice.gameplay.content.gen.pipe.entity.hero.PipeHero.getMissingno(),
+                                new ArrayList<>(),
+                                java.util.Collections.singletonList(h.getHeroType()));
+                        if (picked != null && !picked.isEmpty()) {
+                            newType = picked.get(0);
+                        } else {
+                            newType = com.tann.dice.gameplay.content.gen.pipe.entity.hero.generate.PipeHeroGenerated.generate(
+                                    h.getHeroCol(), h.getLevel() + 1);
+                        }
+                    }
+                    if (newType != null && !newType.isMissingno()) {
+                        String oldName = h.getName(true);
+                        h.levelUpTo(newType, ctx);
+                        LevelEndPhase.unequipHero(ctx.getParty(), h, oldName);
+                        h.getBlankState();
+                    }
+                }
+                break;
+            }
+            default:
+                break;
         }
     }
 
@@ -1329,23 +1431,18 @@ public class HeadlessBattleController {
     private static final boolean SKIP_OPTIONAL_TWEAKS =
             !"0".equals(System.getenv("SND_SKIP_OPTIONAL_TWEAKS"));
 
-    private static String extractChoiceStyle(ChoicePhase cp, int[] outVal) {
+    public static String extractChoiceStyle(ChoicePhase cp, int[] outVal) {
         if (outVal != null && outVal.length > 0) outVal[0] = 1;
+        if (cp == null) return "Number";
         try {
-            Field typeField = ChoicePhase.class.getDeclaredField("choiceType");
-            typeField.setAccessible(true);
-            Object choiceType = typeField.get(cp);
+            Object choiceType = CHOICE_TYPE_FIELD.get(cp);
             if (choiceType == null) return "Number";
-            Field styleField = choiceType.getClass().getDeclaredField("cs");
-            Field valField = choiceType.getClass().getDeclaredField("v");
-            styleField.setAccessible(true);
-            valField.setAccessible(true);
             if (outVal != null && outVal.length > 0) {
-                outVal[0] = valField.getInt(choiceType);
+                outVal[0] = CHOICE_VAL_FIELD.getInt(choiceType);
             }
-            return String.valueOf(styleField.get(choiceType));
-        } catch (Exception ignored) {
-            return "Number";
+            return String.valueOf(CHOICE_STYLE_FIELD.get(choiceType));
+        } catch (IllegalAccessException e) {
+            throw new RuntimeException(e);
         }
     }
 
@@ -1354,14 +1451,20 @@ public class HeadlessBattleController {
         if (opts == null || opts.isEmpty()) return false;
         boolean hasModifier = false;
         for (Choosable c : opts) {
-            if (c instanceof Modifier) {
+            if (c instanceof Modifier && !isSkipChoosable(c)) {
                 hasModifier = true;
-            } else if (!"skip".equals(c.getName())) {
+            } else if (!isSkipChoosable(c)) {
                 return false;
             }
         }
         if (!hasModifier) return false;
         return "Optional".equals(extractChoiceStyle(cp, null));
+    }
+
+    /** Public entrypoint for deterministic unit testing of arbitrary Phase instances. */
+    public void enqueueDecisionPhase(Phase p) {
+        this.fl = null;
+        collectDecisionPhases(p);
     }
 
     private void collectDecisionPhases(Phase p) {
@@ -1397,7 +1500,9 @@ public class HeadlessBattleController {
             if (ct != null && ctx != null && ctx.getParty() != null) {
                 List<Item> toLose = ct.getItemsToLose(new ArrayList<>(ctx.getParty().getItems()));
                 if (toLose != null && !toLose.isEmpty()) {
-                    pendingDecisions.add(new PendingDecision(PendingDecision.Kind.ITEM_COMBINE, p, "Optional", 1));
+                    Choosable reward = ct.getReward(toLose);
+                    pendingDecisions.add(new PendingDecision(
+                            PendingDecision.Kind.ITEM_COMBINE, p, "Optional", 1, new ArrayList<>(toLose), reward));
                 }
             }
             return;

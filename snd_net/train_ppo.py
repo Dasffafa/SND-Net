@@ -18,7 +18,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributions import Bernoulli, Categorical
 
-from snd_net.env import SNDGymEnv
+from snd_net.env import SNDGymEnv, default_data_dir
 from snd_net.eval_replay import (
     MACRO_PHASES,
     OPTION_PHASES,
@@ -32,7 +32,7 @@ from snd_net.eval_replay import (
     save_recorded_trace,
     evaluate_fixed_seeds,
 )
-from snd_net.model import ModelConfig, SNDEntityTransformer
+from snd_net.model import ModelConfig, SNDEntityTransformer, load_checkpoint_model
 from snd_net.tokenizer import EncodedObs, PHASE_TO_ID, collate_obs, encode_obs
 
 
@@ -237,9 +237,6 @@ def run_training(args: argparse.Namespace) -> None:
     device = torch.device("cuda" if (torch.cuda.is_available() and not args.cpu) else "cpu")
     n_envs = max(1, int(args.num_envs))
     envs = [SNDGymEnv(difficulty=args.difficulty) for _ in range(n_envs)]
-    cfg = ModelConfig.cpu_test(envs[0].meta) if args.preset == "cpu_test" else ModelConfig.rtx4060(envs[0].meta)
-    model = SNDEntityTransformer(cfg).to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, eps=1e-5, weight_decay=1e-4)
 
     start_update = 1
     resume_path: Path | None = None
@@ -257,29 +254,29 @@ def run_training(args: argparse.Namespace) -> None:
             resume_path = find_latest_checkpoint(args.save_dir)
 
     if resume_path is not None and resume_path.exists():
-        ckpt = torch.load(resume_path, map_location=device, weights_only=True)
-        state_dict = ckpt["model"]
-        expanded_proj = False
-        if "global_proj.weight" in state_dict:
-            w_old = state_dict["global_proj.weight"]
-            w_cur = model.global_proj.weight
-            if w_old.shape[0] == w_cur.shape[0] and w_old.shape[1] < w_cur.shape[1]:
-                padded = torch.zeros_like(w_cur)
-                padded[:, : w_old.shape[1]] = w_old.to(padded.device)
-                state_dict = dict(state_dict)
-                state_dict["global_proj.weight"] = padded
-                expanded_proj = True
-        missing, unexpected = model.load_state_dict(state_dict, strict=False)
-        if expanded_proj or missing or unexpected:
-            print(f"[SND-Net] Partial checkpoint load (missing={len(missing)}, unexpected={len(unexpected)}); optimizer state reset.")
-        elif "optimizer" in ckpt:
-            optimizer.load_state_dict(ckpt["optimizer"])
+        model, ckpt, cfg = load_checkpoint_model(
+            resume_path,
+            device=device,
+            preset=args.preset,
+            meta=envs[0].meta,
+            allow_partial=getattr(args, "allow_partial_load", False),
+        )
+        optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, eps=1e-5, weight_decay=1e-4)
+        if not getattr(args, "allow_partial_load", False) and "optimizer" in ckpt:
+            try:
+                optimizer.load_state_dict(ckpt["optimizer"])
+            except Exception as exc:
+                print(f"[SND-Net] Optimizer state skipped ({exc}); using fresh optimizer.")
         start_update = int(ckpt.get("update", 0)) + 1
         print(f"[SND-Net] Resumed from {resume_path} (next update={start_update})")
     elif explicit_resume:
         raise FileNotFoundError(f"checkpoint not found: {resume_path}")
-    elif args.auto_resume or args.resume:
-        print(f"[SND-Net] No checkpoint found in {args.save_dir}, starting fresh")
+    else:
+        if args.auto_resume or args.resume:
+            print(f"[SND-Net] No checkpoint found in {args.save_dir}, starting fresh")
+        cfg = ModelConfig.cpu_test(envs[0].meta) if args.preset == "cpu_test" else ModelConfig.rtx4060(envs[0].meta)
+        model = SNDEntityTransformer(cfg).to(device)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, eps=1e-5, weight_decay=1e-4)
 
     if args.save_dir:
         Path(args.save_dir).mkdir(parents=True, exist_ok=True)
@@ -451,18 +448,9 @@ def run_training(args: argparse.Namespace) -> None:
                         lock_dist.probs[:n_h].cpu().numpy().tolist(),
                     )
                 else:
-                    if getattr(args, "delegate_item_prior", False) and phase_cur == "LEVEL_END_ITEM":
-                        valid_idx = np.flatnonzero(enc.act_mask)
-                        if len(valid_idx) > 0:
-                            best_pos = int(np.argmax(enc.act_prior[valid_idx]))
-                            act_idx = int(valid_idx[best_pos])
-                        else:
-                            act_idx = 0
-                        lp = 0.0
-                    else:
-                        dist = Categorical(logits=out["act_logits"][e_i])
-                        act_idx = int(dist.sample().item())
-                        lp = float(dist.log_prob(torch.tensor(act_idx, device=device)).item())
+                    dist = Categorical(logits=out["act_logits"][e_i])
+                    act_idx = int(dist.sample().item())
+                    lp = float(dist.log_prob(torch.tensor(act_idx, device=device)).item())
                     stop_act = 0
                     lock_sample = np.zeros(len(enc.hero_alive_mask), dtype=np.int64)
                     roll_probs = None
@@ -594,7 +582,7 @@ def run_training(args: argparse.Namespace) -> None:
                     battle_id=battle_ids[e_i],
                     level=lvl,
                     is_macro=(phase_cur in MACRO_PHASES),
-                    is_item_phase=(getattr(args, "delegate_item_prior", False) and phase_cur == "LEVEL_END_ITEM"),
+                    is_item_phase=False,
                     is_snapshot=ep_is_snapshot[e_i],
                 )
                 per_env_records[e_i].append(rec)
@@ -809,10 +797,7 @@ def run_training(args: argparse.Namespace) -> None:
                 # Non-rolling actions use categorical PPO; rolling decisions are factored below.
                 pi_loss_sum = torch.zeros((), device=device)
                 pi_factor_count = torch.zeros((), device=device)
-                # [临时屏蔽] 排除物品选择/配装阶段（is_item_phase）的策略反向传播，保留原逻辑在下方注释中
-                is_item_t = torch.tensor([records[i].is_item_phase for i in mb_idx], dtype=torch.bool, device=device)
-                # non_roll = ~is_roll_t
-                non_roll = (~is_roll_t) & (~is_item_t)
+                non_roll = ~is_roll_t
                 if non_roll.any():
                     nr_ratio = ratio[non_roll]
                     nr_adv = adv_t[non_roll]
@@ -849,9 +834,7 @@ def run_training(args: argparse.Namespace) -> None:
                 pi_loss = pi_loss_sum / pi_factor_count.clamp(min=1)
                 v_loss = 0.5 * F.mse_loss(out["value"], ret_t)
                 is_macro_t = torch.tensor([records[i].is_macro for i in mb_idx], dtype=torch.bool, device=device)
-                # ent_w = torch.where(is_macro_t, torch.full_like(ent, args.macro_ent_coef), torch.full_like(ent, args.ent_coef))
                 ent_w = torch.where(is_macro_t, torch.full_like(ent, args.macro_ent_coef), torch.full_like(ent, args.ent_coef))
-                ent_w = torch.where(is_item_t, torch.zeros_like(ent_w), ent_w)
                 weighted_ent_loss = -(ent * ent_w).mean()
 
                 # 辅助监督头损失（pwin_logit, levels_left, non_perma_death）
@@ -868,7 +851,11 @@ def run_training(args: argparse.Namespace) -> None:
                     tgt_npd = torch.tensor([records[i].target_npd for i in mb_idx], dtype=torch.float32, device=device)
                     aux_loss = aux_loss + 0.1 * F.mse_loss(out["non_perma_death"][b_mask], tgt_npd[b_mask])
 
-                hero_aux_mask = batch["hero_valid_mask"]
+                hero_aux_mask = (
+                    batch["hero_valid_mask"].unsqueeze(-1)
+                    & batch["hero_alive_mask"].unsqueeze(-1)
+                    & batch["hero_sides_nonblank"]
+                )
                 if hero_aux_mask.any():
                     aux_loss = aux_loss + 0.05 * F.mse_loss(
                         out["side_val_pred"][hero_aux_mask],
@@ -1061,18 +1048,12 @@ def main() -> None:
         help="独立评估模式：greedy / stochastic / random(随机基线) / all(三者同测)",
     )
     p.add_argument(
-        "--delegate-item-prior",
-        action="store_true",
-        help="可选：将 LEVEL_END_ITEM 阶段委托给静态先验贪心托管（默认关闭，全阶段端到端训练）",
-    )
-    p.add_argument(
         "--allow-partial-load",
         action="store_true",
-        help="允许 --eval-episodes 在权重键不完全匹配时以 strict=False 加载（默认 strict=True）",
+        help="允许在权重键不完全匹配时以 strict=False 加载（默认 strict=True）",
     )
     args = p.parse_args()
-    default_data_dir = r"H:\SND-Net-Data" if os.name == "nt" else "/home/thecatist/SND-Net-Data"
-    data_root = Path(os.environ.get("SND_DATA_DIR", default_data_dir))
+    data_root = default_data_dir()
     batch = args.run_name.strip() or "default"
     if not args.save_dir:
         args.save_dir = str(data_root / "checkpoints" / batch)
@@ -1088,20 +1069,23 @@ def main() -> None:
         if args.eval_mode != "random":
             probe = SNDGymEnv(difficulty=args.difficulty)
             try:
-                cfg = ModelConfig.cpu_test(probe.meta) if args.preset == "cpu_test" else ModelConfig.rtx4060(probe.meta)
+                meta = probe.meta
             finally:
                 probe.close()
-            model = SNDEntityTransformer(cfg).to(device)
-            ckpt_path = Path(args.resume) if args.resume and args.resume.lower() not in ("auto", "latest") else find_latest_checkpoint(args.save_dir)
+            if args.resume and args.resume.lower() not in ("auto", "latest"):
+                cand = Path(args.resume)
+                ckpt_path = find_latest_checkpoint(cand) if cand.is_dir() else cand
+            else:
+                ckpt_path = find_latest_checkpoint(args.save_dir)
             if ckpt_path is None or not ckpt_path.is_file():
                 raise FileNotFoundError("--eval-episodes requires a checkpoint via --resume or --save-dir")
-            ckpt = torch.load(ckpt_path, map_location=device, weights_only=True)
-            if args.allow_partial_load:
-                missing, unexpected = model.load_state_dict(ckpt["model"], strict=False)
-                if missing or unexpected:
-                    print(f"[SND-Net] Eval partial load: missing={missing}, unexpected={unexpected}", flush=True)
-            else:
-                model.load_state_dict(ckpt["model"], strict=True)
+            model, _ckpt, _cfg = load_checkpoint_model(
+                ckpt_path,
+                device=device,
+                preset=args.preset,
+                meta=meta,
+                allow_partial=args.allow_partial_load,
+            )
         if args.eval_mode == "all":
             report = {
                 m: evaluate_fixed_seeds(
